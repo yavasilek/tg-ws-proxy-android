@@ -97,7 +97,7 @@
             </intent-filter>
         </receiver>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="com.amurcanov.tgwsproxy.UpdateFileProvider"
             android:authorities="${applicationId}.updates"
             android:exported="false"
             android:grantUriPermissions="true">

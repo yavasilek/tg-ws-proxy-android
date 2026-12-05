@@ -22,6 +22,8 @@ internal const val MAX_UPDATE_APK_BYTES = 50L * 1024 * 1024
 private val downloadLock = Mutex()
 private val downloadHosts = setOf("github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
 
+class UpdateFileProvider : FileProvider()
+
 internal suspend fun downloadUpdate(
     context: Context,
     release: AppReleaseInfo,
