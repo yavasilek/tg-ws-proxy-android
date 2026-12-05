@@ -1,22 +1,20 @@
 package com.amurcanov.tgwsproxy.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.AbsoluteRoundedCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -46,62 +44,48 @@ fun FloatingToolbar(
     onPaletteChange: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val configuration = LocalConfiguration.current
-    val density = LocalDensity.current
-    val screenHeightPx = remember(configuration.screenHeightDp, density) {
-        with(density) { configuration.screenHeightDp.dp.toPx() }
-    }
-    val screenWidthPx = remember(configuration.screenWidthDp, density) {
-        with(density) { configuration.screenWidthDp.dp.toPx() }
-    }
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val density = LocalDensity.current
+        val heightPx = constraints.maxHeight.toFloat()
 
-    var offsetY by rememberSaveable { mutableFloatStateOf(-1f) }
-    var isRightSide by rememberSaveable { mutableStateOf(true) }
-    var isExpanded by rememberSaveable { mutableStateOf(false) }
-    var tabHeightPx by remember { mutableFloatStateOf(0f) }
-    var panelHeightPx by remember { mutableFloatStateOf(0f) }
+        var offsetY by rememberSaveable { mutableFloatStateOf(-1f) }
+        var isExpanded by rememberSaveable { mutableStateOf(false) }
+        var tabHeightPx by remember { mutableFloatStateOf(0f) }
+        var panelHeightPx by remember { mutableFloatStateOf(0f) }
 
-    val tabWidthDp = 42.dp
-    val tabHeightDp = 52.dp
-    val panelWidthDp = 220.dp
+        val tabWidthDp = 42.dp
+        val tabHeightDp = 52.dp
+        val gap = 8.dp
+        val panelWidthDp = (maxWidth - tabWidthDp - gap).coerceIn(0.dp, 220.dp)
 
-    val tabWidthPx = remember(density) { with(density) { tabWidthDp.toPx() } }
-    val fallbackTabHeightPx = remember(density) { with(density) { tabHeightDp.toPx() } }
-    val edgePaddingPx = remember(density) { with(density) { 8.dp.toPx() } }
-    val safeTopPx = WindowInsets.safeDrawing.getTop(density).toFloat()
-    val safeBottomPx = WindowInsets.safeDrawing.getBottom(density).toFloat()
-    val effectiveTabHeightPx = maxOf(tabHeightPx, fallbackTabHeightPx)
-    val floatingHeightPx = if (isExpanded && panelHeightPx > 0f) {
-        maxOf(effectiveTabHeightPx, panelHeightPx)
-    } else {
-        effectiveTabHeightPx
-    }
-    val minOffsetY = safeTopPx + edgePaddingPx
-    val maxOffsetY = (screenHeightPx - safeBottomPx - floatingHeightPx - edgePaddingPx)
-        .coerceAtLeast(minOffsetY)
-    val defaultOffsetY = (screenHeightPx * 0.24f).coerceIn(minOffsetY, maxOffsetY)
-
-    val targetXPx = if (isRightSide) screenWidthPx - tabWidthPx else 0f
-
-    val animatedTabXPx by animateFloatAsState(
-        targetValue = targetXPx,
-        animationSpec = spring(stiffness = Spring.StiffnessLow),
-        label = "tab_shift"
-    )
-
-    LaunchedEffect(minOffsetY, maxOffsetY) {
-        offsetY = if (offsetY < 0f) {
-            defaultOffsetY
+        val fallbackTabHeightPx = remember(density) { with(density) { tabHeightDp.toPx() } }
+        val edgePaddingPx = remember(density) { with(density) { 8.dp.toPx() } }
+        val safeTopPx = WindowInsets.safeDrawing.getTop(density).toFloat()
+        val safeBottomPx = WindowInsets.safeDrawing.getBottom(density).toFloat()
+        val effectiveTabHeightPx = maxOf(tabHeightPx, fallbackTabHeightPx)
+        val floatingHeightPx = if (isExpanded && panelHeightPx > 0f) {
+            maxOf(effectiveTabHeightPx, panelHeightPx)
         } else {
-            offsetY.coerceIn(minOffsetY, maxOffsetY)
+            effectiveTabHeightPx
         }
-    }
+        val minOffsetY = safeTopPx + edgePaddingPx
+        val maxOffsetY = (heightPx - safeBottomPx - floatingHeightPx - edgePaddingPx)
+            .coerceAtLeast(minOffsetY)
+        val defaultOffsetY = (heightPx * 0.24f).coerceIn(minOffsetY, maxOffsetY)
 
-    Box(modifier = modifier.fillMaxSize()) {
+        LaunchedEffect(minOffsetY, maxOffsetY) {
+            offsetY = if (offsetY < 0f) {
+                defaultOffsetY
+            } else {
+                offsetY.coerceIn(minOffsetY, maxOffsetY)
+            }
+        }
+
         Surface(
             onClick = { isExpanded = !isExpanded },
             modifier = Modifier
-                .offset { IntOffset(animatedTabXPx.roundToInt(), offsetY.roundToInt()) }
+                .align(AbsoluteAlignment.TopRight)
+                .offset { IntOffset(0, offsetY.coerceIn(minOffsetY, maxOffsetY).roundToInt()) }
                 .onGloballyPositioned { coordinates ->
                     tabHeightPx = coordinates.size.height.toFloat()
                 }
@@ -113,10 +97,7 @@ fun FloatingToolbar(
                         }
                     )
                 },
-            shape = if (isRightSide)
-                RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp)
-            else
-                RoundedCornerShape(topEnd = 14.dp, bottomEnd = 14.dp),
+            shape = AbsoluteRoundedCornerShape(topLeft = 14.dp, bottomLeft = 14.dp),
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.9f),
             shadowElevation = 6.dp,
             tonalElevation = 4.dp,
@@ -138,16 +119,14 @@ fun FloatingToolbar(
             visible = isExpanded,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.offset {
-                val panelWidthPx = with(density) { panelWidthDp.toPx() }
-                val gap = with(density) { 8.dp.toPx() }
-                val panelX = if (isRightSide) {
-                    (targetXPx - panelWidthPx - gap).roundToInt()
-                } else {
-                    (tabWidthPx + gap).roundToInt()
+            modifier = Modifier
+                .align(AbsoluteAlignment.TopRight)
+                .absoluteOffset {
+                    IntOffset(
+                        -(tabWidthDp + gap).roundToPx(),
+                        offsetY.coerceIn(minOffsetY, maxOffsetY).roundToInt()
+                    )
                 }
-                IntOffset(panelX, offsetY.roundToInt())
-            }
         ) {
             Surface(
                 modifier = Modifier.onGloballyPositioned { coordinates ->
@@ -159,7 +138,7 @@ fun FloatingToolbar(
                 tonalElevation = 4.dp,
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp).width(panelWidthDp - 24.dp),
+                    modifier = Modifier.width(panelWidthDp).padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
