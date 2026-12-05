@@ -83,6 +83,7 @@ pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
 // proxy/config.py::ProxyConfig — мобильные эквиваленты
 pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(false);
+pub static CF_PORT80_FALLBACK: AtomicBool = AtomicBool::new(false);
 pub static H2_MEDIA_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static FORCE_TEST_DC: AtomicBool = AtomicBool::new(false);
 pub static PROXY_PROTOCOL: AtomicBool = AtomicBool::new(false);
@@ -333,6 +334,7 @@ pub struct Stats {
     pub h2_errors: AtomicI64,
     pub connections_tcp_fallback: AtomicI64,
     pub connections_cfproxy: AtomicI64,
+    pub cf_port80: AtomicBool,
     pub connections_fronting: AtomicI64,
     pub connections_bad: AtomicI64,
     pub connections_masked: AtomicI64,
@@ -368,7 +370,7 @@ impl Stats {
             "n/a".to_string()
         };
         format!(
-            "total={} active={} ws={} h2={} h2_tcp={} h2_req={} h2_err={} tcp_fb={} cf={} front={} bad={} masked={} err={} pool={} cf_pool={} up={} down={} up_bytes={} down_bytes={}",
+            "total={} active={} ws={} h2={} h2_tcp={} h2_req={} h2_err={} tcp_fb={} cf={} front={} bad={} masked={} err={} pool={} cf_pool={} up={} down={} up_bytes={} down_bytes={} cf_port80={}",
             self.connections_total.load(Ordering::Relaxed),
             self.connections_active.load(Ordering::Relaxed),
             self.connections_ws.load(Ordering::Relaxed),
@@ -388,6 +390,7 @@ impl Stats {
             human_bytes(self.bytes_down.load(Ordering::Relaxed)),
             self.bytes_up.load(Ordering::Relaxed),
             self.bytes_down.load(Ordering::Relaxed),
+            u8::from(self.cf_port80.load(Ordering::Relaxed)),
         )
     }
 
@@ -430,6 +433,7 @@ impl Stats {
         self.h2_errors.store(0, Ordering::Relaxed);
         self.connections_tcp_fallback.store(0, Ordering::Relaxed);
         self.connections_cfproxy.store(0, Ordering::Relaxed);
+        self.cf_port80.store(false, Ordering::Relaxed);
         self.connections_fronting.store(0, Ordering::Relaxed);
         self.connections_bad.store(0, Ordering::Relaxed);
         self.connections_masked.store(0, Ordering::Relaxed);

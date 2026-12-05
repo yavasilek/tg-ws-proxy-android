@@ -280,6 +280,11 @@ pub extern "C" fn SetDisableSecure(v: c_int) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn SetCfPort80Fallback(v: c_int) {
+    CF_PORT80_FALLBACK.store(v != 0, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn SetH2Enabled(v: c_int) {
     H2_MEDIA_ENABLED.store(v != 0, Ordering::Relaxed);
 }

@@ -88,6 +88,8 @@ class ProxyService : Service() {
         val isVerifiedRunning: StateFlow<Boolean> = _isVerifiedRunning
         private val _connectionState = MutableStateFlow(ConnectionState.STOPPED)
         val connectionState: StateFlow<ConnectionState> = _connectionState
+        private val _cloudflarePort80 = MutableStateFlow(false)
+        val cloudflarePort80: StateFlow<Boolean> = _cloudflarePort80
     }
 
     override fun onCreate() {
@@ -202,6 +204,7 @@ class ProxyService : Service() {
 
     // All native start/stop calls are serialized. Late completions cannot undo a user stop.
     private suspend fun startEngine(token: Int) {
+        _cloudflarePort80.value = false
         acquireWakeLock()
         val result = try {
             withContext(Dispatchers.IO) {
@@ -210,6 +213,9 @@ class ProxyService : Service() {
                 check(options.isValid()) { getString(R.string.invalid_network_settings) }
                 NativeProxy.setH2Enabled(options.h2)
                 NativeProxy.setDisableSecure(options.noSecure)
+                NativeProxy.setCfPort80Fallback(
+                    lastCfEnabled && options.cfPort80Fallback && !options.noSecure && !options.testDc
+                )
                 NativeProxy.setCfWorkerDomains(options.workers)
                 NativeProxy.setFakeTlsDomain(options.fakeTls.trim())
                 NativeProxy.setForceTestDc(options.testDc)
@@ -251,12 +257,13 @@ class ProxyService : Service() {
                         val raw = withContext(Dispatchers.IO) { NativeProxy.getStats() }
                         if (raw != null && token == generation && requested) {
                             active = extractStat(raw, "active=").toIntOrNull() ?: 0
+                            _cloudflarePort80.value = extractStat(raw, "cf_port80=") == "1"
                             holdCpu = lease.update(SystemClock.elapsedRealtime(), network.available, active,
                                 extractStat(raw, "up_bytes=").toLongOrNull() ?: 0L,
                                 extractStat(raw, "down_bytes=").toLongOrNull() ?: 0L)
                             if (holdCpu) acquireWakeLock() else releaseWakeLock()
                             val total = parseHumanBytes(extractStat(raw, "up=")) + parseHumanBytes(extractStat(raw, "down="))
-                            val prefix = getString(connectionStatusResource(_connectionState.value))
+                            val prefix = getString(connectionStatusResource(_connectionState.value, _cloudflarePort80.value))
                             updateNotification(prefix + " - " + getString(R.string.notification_traffic, formatBytes(total), active))
                         }
                     }
@@ -303,7 +310,7 @@ class ProxyService : Service() {
         if (state != _connectionState.value) Log.i(TAG, "Connection state: $state")
         _connectionState.value = state
         _isVerifiedRunning.value = engineReady && network.available && state != ConnectionState.RECONNECTING
-        updateNotification(getString(connectionStatusResource(state)), force = true)
+        updateNotification(getString(connectionStatusResource(state, _cloudflarePort80.value)), force = true)
     }
 
     private fun updateNotification(content: String, force: Boolean = false) {
@@ -448,6 +455,7 @@ class ProxyService : Service() {
         _isRunning.value = isRunning
         if (!isRunning) {
             _isVerifiedRunning.value = false
+            _cloudflarePort80.value = false
         }
         ProxyTileSync.requestSync(this)
     }
@@ -539,12 +547,12 @@ class ProxyService : Service() {
     }
 }
 
-fun connectionStatusResource(state: ConnectionState): Int = when (state) {
+fun connectionStatusResource(state: ConnectionState, cloudflarePort80: Boolean = false): Int = when (state) {
     ConnectionState.STOPPED -> R.string.status_disconnected
     ConnectionState.STARTING -> R.string.status_connecting
     ConnectionState.NO_NETWORK -> R.string.status_no_network
     ConnectionState.RECONNECTING -> R.string.status_reconnecting
-    ConnectionState.READY -> R.string.status_proxy_ready
+    ConnectionState.READY -> if (cloudflarePort80) R.string.status_proxy_ready_cf_port80 else R.string.status_proxy_ready
     ConnectionState.UNVERIFIED -> R.string.status_network_unverified
     ConnectionState.ERROR -> R.string.status_service_error
 }

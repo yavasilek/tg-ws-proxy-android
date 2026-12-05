@@ -46,6 +46,16 @@ fun EngineSettingsSection(store: SettingsStore, running: Boolean, cfEnabled: Boo
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         EngineSwitch(stringResource(R.string.engine_no_secure), options.noSecure, !running) { save(options.copy(noSecure = it)) }
+        EngineSwitch(
+            stringResource(R.string.engine_cf_port80_fallback),
+            options.cfPort80Fallback,
+            !running && cfEnabled && !options.noSecure && !options.testDc
+        ) { save(options.copy(cfPort80Fallback = it)) }
+        Text(
+            stringResource(R.string.engine_cf_port80_fallback_help),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
         OutlinedTextField(value = options.workers, onValueChange = { save(options.copy(workers = it)) },
             label = { Text(stringResource(R.string.engine_workers)) }, modifier = Modifier.fillMaxWidth(),
             isError = options.invalidWorkers(),

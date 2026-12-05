@@ -94,8 +94,10 @@ class NativeEngineTest {
     }
 
     @Test fun engineSettingsRoundTripAndValidation() {
-        val value = EngineOptions(h2 = false, noSecure = true, workers = "one.example,two.example", fakeTls = "example.com", bufferKb = 512)
+        val value = EngineOptions(h2 = false, noSecure = true, workers = "one.example,two.example",
+            fakeTls = "example.com", bufferKb = 512, cfPort80Fallback = true)
         assertEquals(value, EngineOptions.fromJson(value.toJson()))
+        assertFalse(EngineOptions.fromJson("""{"noSecure":true}""").cfPort80Fallback)
         assertTrue(value.isValid())
         assertFalse(value.copy(fakeTls = "https://example.com").isValid())
         assertFalse(value.copy(bufferKb = 0).isValid())
@@ -108,5 +110,6 @@ class NativeEngineTest {
         val stats = NativeProxy.getStats().orEmpty()
         assertTrue(stats.contains("up_bytes=0"))
         assertTrue(stats.contains("down_bytes=0"))
+        assertTrue(stats.contains("cf_port80=0"))
     }
 }

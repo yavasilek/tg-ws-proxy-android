@@ -19,6 +19,7 @@ interface ProxyLibrary : Library {
     fun SetFakeTlsDomain(domain: String)
     fun SetH2Enabled(v: Int)
     fun SetDisableSecure(v: Int)
+    fun SetCfPort80Fallback(v: Int)
     fun SetForceTestDc(v: Int)
     fun SetProxyProtocol(v: Int)
     fun GetSecretWithPrefix(): Pointer?
@@ -77,6 +78,10 @@ object NativeProxy {
 
     fun setDisableSecure(v: Boolean) {
         ProxyLibrary.INSTANCE.SetDisableSecure(if (v) 1 else 0)
+    }
+
+    fun setCfPort80Fallback(v: Boolean) {
+        ProxyLibrary.INSTANCE.SetCfPort80Fallback(if (v) 1 else 0)
     }
 
     fun setForceTestDc(v: Boolean) {

@@ -50,6 +50,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
     val isVerifiedRunning by ProxyService.isVerifiedRunning.collectAsStateWithLifecycle()
     val connectionState by ProxyService.connectionState.collectAsStateWithLifecycle()
+    val cloudflarePort80 by ProxyService.cloudflarePort80.collectAsStateWithLifecycle()
 
     val isReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
 
@@ -88,7 +89,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     var isStarting by remember { mutableStateOf(false) }
     val statusText = when {
         isStarting && !isRunning -> stringResource(R.string.status_connecting)
-        else -> stringResource(connectionStatusResource(connectionState))
+        else -> stringResource(connectionStatusResource(connectionState, cloudflarePort80))
     }
 
     LaunchedEffect(isRunning, isVerifiedRunning) {

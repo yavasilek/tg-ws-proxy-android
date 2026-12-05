@@ -904,6 +904,7 @@ pub struct ProxyPools {
     pub h2: crate::h2media::H2Pool,
     pub ws: Arc<WsPool>,
     pub cf_worker: Arc<CfWorkerPool>,
+    cf_port80: Arc<CfPort80Fallback>,
 }
 
 impl ProxyPools {
@@ -912,6 +913,7 @@ impl ProxyPools {
             h2: crate::h2media::H2Pool::new(cancel_token.child_token()),
             ws: Arc::new(WsPool::new(cancel_token.clone())),
             cf_worker: Arc::new(CfWorkerPool::new(cancel_token)),
+            cf_port80: Arc::new(CfPort80Fallback::new(CF_PORT80_FALLBACK.load(Ordering::Relaxed))),
         }
     }
 
@@ -1345,10 +1347,11 @@ async fn try_cfproxy_base_domain(
     dc: i32,
     base_domain: &str,
     ws_path: &str,
-) -> (Option<RawWebSocket>, String) {
+    fallback: &CfPort80Fallback,
+) -> Option<(RawWebSocket, String)> {
     let base_domain = normalize_cf_domain(base_domain);
     if base_domain.is_empty() {
-        return (None, String::new());
+        return None;
     }
     let remaining = cfproxy_429_cooldown_remaining(&base_domain);
     if remaining > Duration::ZERO {
@@ -1357,41 +1360,33 @@ async fn try_cfproxy_base_domain(
             base_domain,
             remaining.as_secs_f64().ceil()
         );
-        return (None, String::new());
+        return None;
     }
-    let _permit = match acquire_cfproxy_attempt_slot().await {
-        Some(p) => p,
-        None => return (None, String::new()),
-    };
+    let _permit = acquire_cfproxy_attempt_slot().await?;
 
     let domain = format!("kws{}.{}", dc, base_domain);
     ldebug!(" CF try {}", domain);
 
-    let (ws, resolved_ip, err) = cf_connect_domain(&domain, ws_path, 5.0).await;
-    if let Some(e) = err {
-        // Cooldown ставим ТОЛЬКО при HTTP 429, иначе любой reset/timeout
-        // выжигал бы домены и плодил лавину cooldown.
-        if is_http_status_error(&e, 429) {
-            mark_cfproxy_429_cooldown(&base_domain, &e);
+    let (result, resolved_ip) = cf_connect_domain(&domain, ws_path, 5.0, fallback).await;
+    let via = if resolved_ip.is_empty() { "hostname" } else { &resolved_ip };
+    match result {
+        Ok(ws) => {
+            clear_cfproxy_429_cooldown(&base_domain);
+            ldebug!(" CF ok {} via {} port={}", domain, via, if ws.secure { 443 } else { 80 });
+            Some((ws, base_domain))
         }
-        if !resolved_ip.is_empty() {
+        Err(e) => {
+            if is_http_status_error(&e.cause, 429) {
+                mark_cfproxy_429_cooldown(&base_domain, &e.cause);
+            }
             log_cf_conn_error(
-                &format!(" CF fail {} via {}: {}", domain, resolved_ip, e.compact()),
-                &e,
+                &format!(" CF fail {} via {} port={} stage={}: {}",
+                    domain, via, e.port, e.stage, e.cause.compact()),
+                &e.cause,
             );
-        } else {
-            log_cf_conn_error(&format!(" CF fail {}: {}", domain, e.compact()), &e);
+            None
         }
-        return (None, String::new());
     }
-
-    clear_cfproxy_429_cooldown(&base_domain);
-    if !resolved_ip.is_empty() {
-        ldebug!(" CF ok {} via {}", domain, resolved_ip);
-    } else {
-        ldebug!(" CF ok {} via hostname", domain);
-    }
-    (ws, base_domain)
 }
 
 // Только устанавливает WS-соединение через CF, НЕ трогая conn.
@@ -1399,6 +1394,7 @@ async fn cfproxy_acquire_ws(
     dc: i32,
     is_media: bool,
     ws_path: &str,
+    fallback: &Arc<CfPort80Fallback>,
     cancel_token: &CancellationToken,
 ) -> Option<(RawWebSocket, String)> {
     let (enabled, domains) = {
@@ -1422,59 +1418,39 @@ async fn cfproxy_acquire_ws(
         ordered.len()
     );
 
-    let mut ws: Option<RawWebSocket> = None;
-    let mut chosen_domain = String::new();
-
-    if !ordered.is_empty() && !ordered[0].is_empty() {
-        let (w, d) = try_cfproxy_base_domain(dc, &ordered[0], ws_path).await;
-        ws = w;
-        chosen_domain = d;
-    }
-
-    if ws.is_none() && ordered.len() > 1 {
-        let remaining_domains: Vec<String> = ordered[1..].to_vec();
+    let mut selected = try_cfproxy_base_domain(dc, &ordered[0], ws_path, fallback).await;
+    if selected.is_none() && ordered.len() > 1 {
         let sem = Arc::new(tokio::sync::Semaphore::new(CFPROXY_FALLBACK_PARALLEL));
-        let mut handles = Vec::new();
-        for bd in remaining_domains {
+        let mut attempts = tokio::task::JoinSet::new();
+        for bd in ordered.into_iter().skip(1) {
             let sem = sem.clone();
             let cancel = cancel_token.clone();
+            let fallback = fallback.clone();
             let ws_path = ws_path.to_string();
-            handles.push(tokio::spawn(async move {
+            attempts.spawn(async move {
                 tokio::select! {
                     _ = cancel.cancelled() => None,
                     r = async {
                         let _p = sem.acquire().await.ok()?;
-                        let (w, d) = try_cfproxy_base_domain(dc, &bd, &ws_path).await;
-                        w.map(|ws| (ws, d))
+                        try_cfproxy_base_domain(dc, &bd, &ws_path, &fallback).await
                     } => r,
                 }
-            }));
+            });
         }
-        for h in handles {
-            if let Ok(Some((w, d))) = h.await {
-                if ws.is_none() {
-                    ws = Some(w);
-                    chosen_domain = d;
-                } else {
-                    tokio::spawn(async move {
-                        w.close().await;
-                    });
-                }
+        while let Some(attempt) = attempts.join_next().await {
+            if let Ok(Some(connection)) = attempt {
+                selected = Some(connection);
+                break;
             }
         }
     }
 
-    match ws {
-        Some(w) => {
-            if !chosen_domain.is_empty() {
-                if crate::balancer::BALANCER
-                    .write()
-                    .update_domain_for_dc(dc, &chosen_domain)
-                {
-                    linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
-                }
+    match selected {
+        Some((ws, chosen_domain)) => {
+            if crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen_domain) {
+                linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
             }
-            Some((w, chosen_domain))
+            Some((ws, chosen_domain))
         }
         None => {
             lwarn!(" CF fallback DC{}{}: все CF домены недоступны", dc, m_tag);
@@ -1588,6 +1564,9 @@ where
         if let Some(ws) = worker_ws {
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             if ws.send(relay_init).await.is_ok() {
+                if !ws.secure {
+                    STATS.cf_port80.store(true, Ordering::Relaxed);
+                }
                 bridge_ws(
                     conn_read,
                     conn_write,
@@ -1614,7 +1593,7 @@ where
     if use_cf
         && is_media
         && H2_MEDIA_ENABLED.load(Ordering::Relaxed)
-        && !DISABLE_SECURE.load(Ordering::Relaxed)
+        && pools.cf_port80.use_tls()
     {
         if let Some(lane) = pools.h2.open(dc, &label).await {
             STATS.connections_h2.fetch_add(1, Ordering::Relaxed);
@@ -1637,12 +1616,18 @@ where
     // Шаг 2: cf-ws (без halves).
     if use_cf {
         if let Some((ws, _chosen_domain)) =
-            cfproxy_acquire_ws(dc, is_media, ws_path, &cancel_token).await
+            cfproxy_acquire_ws(dc, is_media, ws_path, &pools.cf_port80, &cancel_token).await
         {
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
             linfo!(" DC{}{} подключен через CF", dc, m_tag);
 
             if ws.send(relay_init).await.is_ok() {
+                if !ws.secure {
+                    STATS.cf_port80.store(true, Ordering::Relaxed);
+                    if pools.cf_port80.remember_port80() {
+                        linfo!(" CF port=80 without TLS selected for this network");
+                    }
+                }
                 bridge_ws(
                     conn_read,
                     conn_write,

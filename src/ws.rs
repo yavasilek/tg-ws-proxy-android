@@ -131,15 +131,24 @@ pub enum WsError {
 }
 
 impl WsError {
+    pub fn is_timeout(&self) -> bool {
+        match self {
+            Self::Timeout => true,
+            Self::Io(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            _ => false,
+        }
+    }
+
     pub fn compact(&self) -> String {
         match self {
             WsError::Canceled => "canceled".to_string(),
             WsError::Timeout => "timeout".to_string(),
             WsError::Handshake(h) => format!("http {}", h.status_code),
             WsError::Io(e) => {
-                if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock
-                {
+                if self.is_timeout() {
                     "timeout".to_string()
                 } else {
                     e.to_string()
@@ -804,15 +813,10 @@ async fn read_line<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<String, Ws
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
-// wsConnectOnce — заголовки 1-в-1 как в Python raw_websocket.py (без User-Agent).
-pub async fn ws_connect_once(
-    dial_addr: &str,
-    domain: &str,
-    path: &str,
-    timeout: Duration,
-) -> Result<RawWebSocket, WsError> {
-    let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
-    ws_connect_once_full(dial_addr, domain, path, timeout, None, secure).await
+pub(crate) struct WsConnectError {
+    pub port: u16,
+    pub stage: &'static str,
+    pub cause: WsError,
 }
 
 pub async fn ws_connect_once_full(
@@ -823,28 +827,47 @@ pub async fn ws_connect_once_full(
     sni: Option<&str>,
     secure: bool,
 ) -> Result<RawWebSocket, WsError> {
+    ws_connect_detailed(dial_addr, domain, path, timeout, sni, secure)
+        .await
+        .map_err(|error| {
+            if !matches!(&error.cause, WsError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionReset) {
+                ldebug!(" WS {} via {} port={} stage={}: {}",
+                    domain, dial_addr, error.port, error.stage, error.cause.compact());
+            }
+            error.cause
+        })
+}
+
+pub(crate) async fn ws_connect_detailed(
+    dial_addr: &str,
+    domain: &str,
+    path: &str,
+    timeout: Duration,
+    sni: Option<&str>,
+    secure: bool,
+) -> Result<RawWebSocket, WsConnectError> {
+    let port = if secure { 443 } else { 80 };
+    let at_stage = |stage, cause| WsConnectError { port, stage, cause };
     if dial_addr.is_empty() {
-        return Err(WsError::Other("empty dial address".to_string()));
+        return Err(at_stage("TCP", WsError::Other("empty dial address".to_string())));
     }
     let path = if path.is_empty() { WS_PATH } else { path };
-    let target_addr = if secure {
-        format!("{}:443", dial_addr)
-    } else {
-        format!("{}:80", dial_addr)
-    };
-
-    let raw_conn = match tokio::time::timeout(timeout, TcpStream::connect(&target_addr)).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => return Err(WsError::Io(e)),
-        Err(_) => return Err(WsError::Timeout),
-    };
+    let target_addr = format!("{dial_addr}:{port}");
+    let raw_conn = tokio::time::timeout(timeout, TcpStream::connect(&target_addr))
+        .await
+        .map_err(|_| at_stage("TCP", WsError::Timeout))?
+        .map_err(|e| at_stage("TCP", e.into()))?;
     set_sock_opts(&raw_conn);
     // A duplicate socket handle allows cancellation-safe shutdown of both halves.
-    let transport = socket2::SockRef::from(&raw_conn).try_clone()?;
+    let transport = socket2::SockRef::from(&raw_conn)
+        .try_clone()
+        .map_err(|e| at_stage("TCP", e.into()))?;
 
     if !secure {
         let (read_half, write_half) = tokio::io::split(raw_conn);
-        return handshake_plain(read_half, write_half, domain, path, timeout, transport).await;
+        return handshake_plain(read_half, write_half, domain, path, timeout, transport)
+            .await
+            .map_err(|e| at_stage("WebSocket", e));
     }
 
     let sni_name = sni.unwrap_or(domain);
@@ -858,27 +881,18 @@ pub async fn ws_connect_once_full(
     let sni_server = server_name(sni_name);
 
     let handshake_timeout = ws_handshake_timeout(timeout);
-    let tls_conn = match tokio::time::timeout(
+    let tls_conn = tokio::time::timeout(
         handshake_timeout,
         connector.connect(sni_server, raw_conn),
     )
     .await
-    {
-        Ok(Ok(c)) => c,
-        Ok(Err(e)) => {
-            if e.kind() != std::io::ErrorKind::ConnectionReset {
-                ldebug!(" ws tls fail {} via {}: {}", domain, dial_addr, e);
-            }
-            return Err(WsError::Io(e));
-        }
-        Err(_) => {
-            ldebug!(" ws tls fail {} via {}: timeout", domain, dial_addr);
-            return Err(WsError::Timeout);
-        }
-    };
+    .map_err(|_| at_stage("TLS", WsError::Timeout))?
+    .map_err(|e| at_stage("TLS", e.into()))?;
 
     let (read_half, write_half) = tokio::io::split(tls_conn);
-    handshake_tls(read_half, write_half, domain, path, timeout, transport).await
+    handshake_tls(read_half, write_half, domain, path, timeout, transport)
+        .await
+        .map_err(|e| at_stage("WebSocket", e))
 }
 
 // wsConnect: пытается ip, при необходимости резолвит DoH

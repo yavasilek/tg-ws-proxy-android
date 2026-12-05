@@ -1,8 +1,9 @@
 use crate::config::*;
-use crate::ws::{is_http_status_error, ws_connect_once, RawWebSocket, WsError};
+use crate::ws::{is_http_status_error, ws_connect_detailed, RawWebSocket, WsConnectError, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -580,39 +581,78 @@ fn new_timed_attempt_timeout(base: Duration, phase: Duration) -> Duration {
     eff
 }
 
-pub async fn cf_connect_domain(
+// Kept in ProxyPools so Android's network recovery starts a fresh TLS preference.
+pub(crate) struct CfPort80Fallback {
+    enabled: bool,
+    prefer_port80: AtomicBool,
+    probe: tokio::sync::Mutex<()>,
+}
+
+impl CfPort80Fallback {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            prefer_port80: AtomicBool::new(false),
+            probe: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn use_tls(&self) -> bool {
+        !DISABLE_SECURE.load(Ordering::Relaxed) && !self.prefer_port80.load(Ordering::Relaxed)
+    }
+
+    fn probe_after_timeouts(
+        &self,
+        hostname_error: &WsError,
+        ip_error: &WsError,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if self.enabled && hostname_error.is_timeout() && ip_error.is_timeout() {
+            self.probe.try_lock().ok()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn remember_port80(&self) -> bool {
+        self.enabled
+            && !DISABLE_SECURE.load(Ordering::Relaxed)
+            && !self.prefer_port80.swap(true, Ordering::Relaxed)
+    }
+}
+
+pub(crate) async fn cf_connect_domain(
     domain: &str,
     path: &str,
     timeout: f64,
-) -> (Option<RawWebSocket>, String, Option<WsError>) {
+    fallback: &CfPort80Fallback,
+) -> (Result<RawWebSocket, WsConnectError>, String) {
     let path = if path.is_empty() { "/apiws" } else { path };
-
-    let attempt_timeout = crate::ws::ws_connect_timeout(timeout);
-    let mut phase_timeout = attempt_timeout;
-    if phase_timeout > CFPROXY_DIAL_PHASE_TIMEOUT {
-        phase_timeout = CFPROXY_DIAL_PHASE_TIMEOUT;
-    }
-
+    let phase_timeout = crate::ws::ws_connect_timeout(timeout).min(CFPROXY_DIAL_PHASE_TIMEOUT);
+    let secure = fallback.use_tls();
     let host_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-    match ws_connect_once(domain, domain, path, host_timeout).await {
-        Ok(ws) => return (Some(ws), String::new(), None),
-        Err(host_err) => {
-            if is_http_status_error(&host_err, 429) {
-                return (None, String::new(), Some(host_err));
-            }
-            let resolved_ip = resolve_doh(domain).await.unwrap_or_default();
-            if resolved_ip.is_empty() {
-                ldebug!(" CF DNS {} -> no result", domain);
-                return (None, String::new(), Some(host_err));
-            }
-            ldebug!(" CF DNS {} -> {}", domain, resolved_ip);
-            let ip_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-            match ws_connect_once(&resolved_ip, domain, path, ip_timeout).await {
-                Ok(ws) => (Some(ws), resolved_ip, None),
-                Err(e) => (None, resolved_ip, Some(e)),
-            }
-        }
+    let host_error = match ws_connect_detailed(domain, domain, path, host_timeout, None, secure).await {
+        Ok(ws) => return (Ok(ws), String::new()),
+        Err(e) if is_http_status_error(&e.cause, 429) => return (Err(e), String::new()),
+        Err(e) => e,
+    };
+    let Some(resolved_ip) = resolve_doh(domain).await.filter(|ip| !ip.is_empty()) else {
+        ldebug!(" CF DNS {} -> no result", domain);
+        return (Err(host_error), String::new());
+    };
+    ldebug!(" CF {} port={} stage={}: {}. DNS -> {}", domain, host_error.port,
+        host_error.stage, host_error.cause.compact(), resolved_ip);
+    let ip_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
+    let result = ws_connect_detailed(&resolved_ip, domain, path, ip_timeout, None, secure).await;
+    let probe = match &result {
+        Err(e) if secure => fallback.probe_after_timeouts(&host_error.cause, &e.cause),
+        _ => None,
+    };
+    if let Some(_probe) = probe {
+        linfo!(" CF {} port=443 timed out twice; trying port=80 without TLS", domain);
+        let plain = ws_connect_detailed(&resolved_ip, domain, path, ip_timeout, None, false).await;
+        return (plain, resolved_ip);
     }
+    (result, resolved_ip)
 }
 
 pub fn log_cf_conn_error(msg: &str, err: &WsError) {
@@ -631,4 +671,37 @@ pub fn log_cf_conn_error(msg: &str, err: &WsError) {
 // активный домен set/save
 pub fn set_active_domain_and_save(_chosen: &str) {
     // Больше не используется для файлов. Балансер обновляется внутри proxy.rs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn port80_probe_requires_opt_in_and_two_timeouts() {
+        let timeout = WsError::Timeout;
+        let io_timeout = WsError::Io(Error::from(ErrorKind::TimedOut));
+        let tls_error = WsError::Io(Error::new(ErrorKind::InvalidData, "certificate rejected"));
+        let disabled = CfPort80Fallback::new(false);
+        assert!(disabled.probe_after_timeouts(&timeout, &io_timeout).is_none());
+
+        let enabled = CfPort80Fallback::new(true);
+        assert!(enabled.probe_after_timeouts(&tls_error, &timeout).is_none());
+        assert!(enabled.probe_after_timeouts(&timeout, &tls_error).is_none());
+        let probe = enabled.probe_after_timeouts(&timeout, &io_timeout).unwrap();
+        assert!(enabled.probe_after_timeouts(&timeout, &timeout).is_none());
+        drop(probe);
+        assert!(enabled.probe_after_timeouts(&timeout, &timeout).is_some());
+    }
+
+    #[test]
+    fn successful_port80_preference_lasts_only_for_the_current_proxy() {
+        let fallback = CfPort80Fallback::new(true);
+        assert!(fallback.use_tls());
+        assert!(fallback.remember_port80());
+        assert!(!fallback.use_tls());
+        assert!(!fallback.remember_port80());
+        assert!(CfPort80Fallback::new(true).use_tls());
+    }
 }

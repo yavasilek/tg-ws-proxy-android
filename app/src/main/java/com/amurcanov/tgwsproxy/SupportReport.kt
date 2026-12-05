@@ -42,7 +42,7 @@ object SupportReport {
         val stats = if (ProxyService.isRunning.value) runCatching { NativeProxy.getStats() }.getOrNull() else null
         val settings = "Cloudflare=${store.cfproxyEnabled.first()}, pool=${store.poolSize.first()}, " +
             "port=${store.port.first().toIntOrNull() ?: "invalid"}, " +
-            "h2=${options.h2}, noSecure=${options.noSecure}, testDc=${options.testDc}, " +
+            "h2=${options.h2}, noSecure=${options.noSecure}, cfPort80Fallback=${options.cfPort80Fallback}, testDc=${options.testDc}, " +
             "proxyProtocol=${options.proxyProtocol}, bufferKb=${options.bufferKb}, " +
             "workersConfigured=${options.workers.isNotBlank()}, fakeTlsConfigured=${options.fakeTls.isNotBlank()}, " +
             "valid=${options.isValid()}"
