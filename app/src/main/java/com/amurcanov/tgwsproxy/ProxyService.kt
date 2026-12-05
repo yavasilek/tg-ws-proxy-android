@@ -214,7 +214,7 @@ class ProxyService : Service() {
                 NativeProxy.setH2Enabled(options.h2)
                 NativeProxy.setDisableSecure(options.noSecure)
                 NativeProxy.setCfPort80Fallback(
-                    lastCfEnabled && options.cfPort80Fallback && !options.noSecure && !options.testDc
+                    options.cfPort80Fallback && options.supportsCfPort80Fallback(lastCfEnabled)
                 )
                 NativeProxy.setCfWorkerDomains(options.workers)
                 NativeProxy.setFakeTlsDomain(options.fakeTls.trim())

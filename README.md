@@ -1,6 +1,6 @@
 # Поддерживаемый Android-форк на Rust
 
-Перенос сетевых изменений Flowseal 1.11.4 и main до `6690b78` от 06.11.2026.
+Перенос сетевых изменений Flowseal 1.12.0 в Android 1.3.6.
 Android 5+ для 32-битной ARM-сборки, Android 7+ для arm64. Python в APK отсутствует.
 Список перенесённых изменений и порядок обновления: [UPSTREAM.md](UPSTREAM.md).
 
@@ -84,7 +84,7 @@ Telegram Android → Локальный MTProto (по умолчанию 127.0.0
 
 ## Быстрый старт
 
-1. Скачайте тестовый APK из [артефактов Actions](https://github.com/yavasilek/tg-ws-proxy-android/actions) или соберите локально. Публичные релизы этого форка пока не выпущены.
+1. Скачайте универсальный APK из [последнего релиза](https://github.com/yavasilek/tg-ws-proxy-android/releases/latest).
 2. Установите приложение на ваш Android-смартфон.
 3. Откройте **TG WS Proxy Android**.
 4. Ознакомьтесь со справкой внутри приложения.

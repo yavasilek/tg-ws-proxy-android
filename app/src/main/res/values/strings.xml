@@ -131,8 +131,8 @@
     <string name="engine_h2">HTTP/2 for media</string>
     <string name="engine_h2_unavailable">HTTP/2 requires Cloudflare, TLS and production datacenters.</string>
     <string name="engine_no_secure">Use port 80 for Cloudflare</string>
-    <string name="engine_cf_port80_fallback">Port 80 fallback for Cloudflare CDN</string>
-    <string name="engine_cf_port80_fallback_help">After two timeouts on port 443, try port 80 without TLS or HTTP/2 for media. Start with 443 again when the network changes.</string>
+    <string name="engine_cf_port80_fallback">Port 80 fallback for Cloudflare</string>
+    <string name="engine_cf_port80_fallback_help">The CDN and Workers can switch to port 80 without TLS after timeouts on port 443. Media over HTTP/2 requires TLS. Start with 443 again when the network changes.</string>
     <string name="engine_workers">Cloudflare Worker domains</string>
     <string name="engine_workers_help">Optional. Separate domains with spaces or commas.</string>
     <string name="engine_fake_tls">Fake TLS domain</string>

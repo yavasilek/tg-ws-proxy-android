@@ -299,7 +299,7 @@ impl H2Pool {
             cancel,
         }
     }
-    pub async fn open(&self, dc: i32, label: &str) -> Option<Arc<Lane>> {
+    pub(crate) async fn open(&self, dc: i32, label: &str, cf: &crate::cfproxy::CfPort80Fallback) -> Option<Arc<Lane>> {
         if !DC_DEFAULT_IPS.contains_key(&dc)
             || self.cancel.is_cancelled()
             || now_monotonic() < self.retry.lock().await.get(&dc).copied().unwrap_or(0.0)
@@ -309,6 +309,9 @@ impl H2Pool {
         let setup = async {
             let domains = BALANCER.read().get_domains_for_dc(dc);
             for base in domains {
+                if cf.is_cooling(&base, true) {
+                    continue;
+                }
                 let host = format!("kws{}.{}", dc, base);
                 if now_monotonic() < self.failed.lock().await.get(&host).copied().unwrap_or(0.0) {
                     continue;
@@ -524,7 +527,8 @@ pub async fn bridge<R, W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (tx, mut rx) = mpsc::channel(1);
-    let read_task = tokio::spawn(async move {
+    let mut client_tasks = JoinSet::new();
+    client_tasks.spawn(async move {
         loop {
             let result = read_packet(&mut reader, &mut dec, tag).await;
             let failed = result.is_err();
@@ -645,8 +649,7 @@ pub async fn bridge<R, W>(
             }
         }
     }
-    read_task.abort();
-    let _ = read_task.await;
+    client_tasks.shutdown().await;
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     if let Some(code) = transport_error {

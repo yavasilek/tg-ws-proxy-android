@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::time::{timeout_at, Instant};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -253,6 +254,15 @@ impl RawWebSocket {
         self.write_frame(&frame, WS_WRITE_TIMEOUT).await
     }
 
+    pub async fn send_init(&self, data: &[u8]) -> Result<(), WsError> {
+        let result = self.send(data).await;
+        if result.is_err() {
+            self.closed.store(true, Ordering::Relaxed);
+            let _ = self.transport.shutdown(std::net::Shutdown::Both);
+        }
+        result
+    }
+
     pub async fn send_batch(&self, parts: &[Vec<u8>]) -> Result<(), WsError> {
         if self.is_closed() {
             return Err(WsError::Other("WebSocket closed".to_string()));
@@ -286,12 +296,11 @@ impl RawWebSocket {
     }
 
     async fn write_frame(&self, frame: &[u8], timeout: Duration) -> Result<(), WsError> {
-        let mut writer = self.writer.lock().await;
-        let res = if timeout > Duration::ZERO {
-            tokio::time::timeout(timeout, write_all_match(&mut writer, frame)).await
-        } else {
-            Ok(write_all_match(&mut writer, frame).await)
-        };
+        let res = tokio::time::timeout(timeout, async {
+            let mut writer = self.writer.lock().await;
+            write_all_match(&mut writer, frame).await
+        })
+        .await;
         match res {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => {
@@ -374,13 +383,15 @@ impl RawWebSocket {
     pub async fn close(&self) {
         let _closing = ClosingTransport(&self.transport);
         let was_closed = self.closed.swap(true, Ordering::Relaxed);
-        if !was_closed {
-            let frame = build_frame(OP_CLOSE, &[], true);
-            let _ = self.write_frame(&frame, WS_CONTROL_TIMEOUT).await;
-        }
-        // Even an earlier EOF, read/write error or peer close must close the socket.
-        let mut writer = self.writer.lock().await;
-        let _ = tokio::time::timeout(WS_CONTROL_TIMEOUT, shutdown_match(&mut writer)).await;
+        let _ = tokio::time::timeout(WS_CONTROL_TIMEOUT, async {
+            let mut writer = self.writer.lock().await;
+            if !was_closed {
+                let frame = build_frame(OP_CLOSE, &[], true);
+                let _ = write_all_match(&mut writer, &frame).await;
+            }
+            let _ = shutdown_match(&mut writer).await;
+        })
+        .await;
     }
 
     // recv с дедлайном чтения (для bridge).
@@ -663,40 +674,19 @@ async fn handshake_tls(
     mut write_half: tokio::io::WriteHalf<TlsStream<TcpStream>>,
     domain: &str,
     path: &str,
-    timeout: Duration,
+    deadline: Instant,
     transport: socket2::Socket,
 ) -> Result<RawWebSocket, WsError> {
-    let mut ws_key_bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut ws_key_bytes);
-    let ws_key = base64::engine::general_purpose::STANDARD.encode(ws_key_bytes);
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
-        path, domain, ws_key
-    );
-    match tokio::time::timeout(timeout, write_half.write_all(req.as_bytes())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(WsError::Io(e)),
-        Err(_) => return Err(WsError::Timeout),
-    }
     let mut bufreader = BufReader::with_capacity(4096, read_half);
-    let (status_code, first_line, headers) = read_http_response(&mut bufreader, timeout).await?;
-    if status_code == 101 {
-        return Ok(RawWebSocket {
-            transport,
-            reader: tokio::sync::Mutex::new(WsReader::Tls(bufreader)),
-            writer: tokio::sync::Mutex::new(WsWriter::Tls(write_half)),
-            frag: tokio::sync::Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-            secure: true,
-        });
-    }
-    let location = headers.get("location").cloned().unwrap_or_default();
-    Err(WsError::Handshake(WsHandshakeError {
-        status_code,
-        status_line: first_line,
-        headers,
-        location,
-    }))
+    upgrade_websocket(&mut bufreader, &mut write_half, domain, path, deadline).await?;
+    Ok(RawWebSocket {
+        transport,
+        reader: tokio::sync::Mutex::new(WsReader::Tls(bufreader)),
+        writer: tokio::sync::Mutex::new(WsWriter::Tls(write_half)),
+        frag: tokio::sync::Mutex::new(Vec::new()),
+        closed: AtomicBool::new(false),
+        secure: true,
+    })
 }
 
 async fn handshake_plain(
@@ -704,9 +694,28 @@ async fn handshake_plain(
     mut write_half: tokio::io::WriteHalf<TcpStream>,
     domain: &str,
     path: &str,
-    timeout: Duration,
+    deadline: Instant,
     transport: socket2::Socket,
 ) -> Result<RawWebSocket, WsError> {
+    let mut bufreader = BufReader::with_capacity(4096, read_half);
+    upgrade_websocket(&mut bufreader, &mut write_half, domain, path, deadline).await?;
+    Ok(RawWebSocket {
+        transport,
+        reader: tokio::sync::Mutex::new(WsReader::Plain(bufreader)),
+        writer: tokio::sync::Mutex::new(WsWriter::Plain(write_half)),
+        frag: tokio::sync::Mutex::new(Vec::new()),
+        closed: AtomicBool::new(false),
+        secure: false,
+    })
+}
+
+async fn upgrade_websocket<R: AsyncReadExt + Unpin, W: AsyncWriteExt + Unpin>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    domain: &str,
+    path: &str,
+    deadline: Instant,
+) -> Result<(), WsError> {
     let mut ws_key_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut ws_key_bytes);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(ws_key_bytes);
@@ -714,22 +723,14 @@ async fn handshake_plain(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
         path, domain, ws_key
     );
-    match tokio::time::timeout(timeout, write_half.write_all(req.as_bytes())).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(WsError::Io(e)),
-        Err(_) => return Err(WsError::Timeout),
-    }
-    let mut bufreader = BufReader::with_capacity(4096, read_half);
-    let (status_code, first_line, headers) = read_http_response(&mut bufreader, timeout).await?;
+    let (status_code, first_line, headers) = timeout_at(deadline, async {
+        writer.write_all(req.as_bytes()).await?;
+        read_http_response(reader).await
+    })
+    .await
+    .map_err(|_| WsError::Timeout)??;
     if status_code == 101 {
-        return Ok(RawWebSocket {
-            transport,
-            reader: tokio::sync::Mutex::new(WsReader::Plain(bufreader)),
-            writer: tokio::sync::Mutex::new(WsWriter::Plain(write_half)),
-            frag: tokio::sync::Mutex::new(Vec::new()),
-            closed: AtomicBool::new(false),
-            secure: false,
-        });
+        return Ok(());
     }
     let location = headers.get("location").cloned().unwrap_or_default();
     Err(WsError::Handshake(WsHandshakeError {
@@ -742,28 +743,18 @@ async fn handshake_plain(
 
 async fn read_http_response<R: AsyncReadExt + Unpin>(
     bufreader: &mut BufReader<R>,
-    timeout: Duration,
 ) -> Result<(i32, String, HashMap<String, String>), WsError> {
     let mut response_lines: Vec<String> = Vec::new();
-    let read_result = tokio::time::timeout(timeout, async {
-        loop {
-            let line = read_line(bufreader).await?;
-            let line = line.trim_end_matches(['\r', '\n']).to_string();
-            if line.is_empty() {
-                break;
-            }
-            response_lines.push(line);
-            if response_lines.len() > 100 {
-                return Err(WsError::Other("too many HTTP headers".to_string()));
-            }
+    loop {
+        let line = read_line(bufreader).await?;
+        let line = line.trim_end_matches(['\r', '\n']).to_string();
+        if line.is_empty() {
+            break;
         }
-        Ok::<(), WsError>(())
-    })
-    .await;
-    match read_result {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(WsError::Timeout),
+        response_lines.push(line);
+        if response_lines.len() > 100 {
+            return Err(WsError::Other("too many HTTP headers".to_string()));
+        }
     }
     if response_lines.is_empty() {
         return Err(WsError::Handshake(WsHandshakeError {
@@ -852,8 +843,8 @@ pub(crate) async fn ws_connect_detailed(
         return Err(at_stage("TCP", WsError::Other("empty dial address".to_string())));
     }
     let path = if path.is_empty() { WS_PATH } else { path };
-    let target_addr = format!("{dial_addr}:{port}");
-    let raw_conn = tokio::time::timeout(timeout, TcpStream::connect(&target_addr))
+    let deadline = Instant::now() + timeout;
+    let raw_conn = timeout_at(deadline, TcpStream::connect((dial_addr, port)))
         .await
         .map_err(|_| at_stage("TCP", WsError::Timeout))?
         .map_err(|e| at_stage("TCP", e.into()))?;
@@ -865,7 +856,7 @@ pub(crate) async fn ws_connect_detailed(
 
     if !secure {
         let (read_half, write_half) = tokio::io::split(raw_conn);
-        return handshake_plain(read_half, write_half, domain, path, timeout, transport)
+        return handshake_plain(read_half, write_half, domain, path, deadline, transport)
             .await
             .map_err(|e| at_stage("WebSocket", e));
     }
@@ -880,9 +871,9 @@ pub(crate) async fn ws_connect_detailed(
     let connector = TlsConnector::from(cfg);
     let sni_server = server_name(sni_name);
 
-    let handshake_timeout = ws_handshake_timeout(timeout);
-    let tls_conn = tokio::time::timeout(
-        handshake_timeout,
+    let tls_deadline = deadline.min(Instant::now() + ws_handshake_timeout(timeout));
+    let tls_conn = timeout_at(
+        tls_deadline,
         connector.connect(sni_server, raw_conn),
     )
     .await
@@ -890,7 +881,7 @@ pub(crate) async fn ws_connect_detailed(
     .map_err(|e| at_stage("TLS", e.into()))?;
 
     let (read_half, write_half) = tokio::io::split(tls_conn);
-    handshake_tls(read_half, write_half, domain, path, timeout, transport)
+    handshake_tls(read_half, write_half, domain, path, deadline, transport)
         .await
         .map_err(|e| at_stage("WebSocket", e))
 }
@@ -1034,6 +1025,28 @@ pub(crate) async fn test_socket() -> (RawWebSocket, TcpStream) {
 #[cfg(test)]
 mod tls_regression_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn websocket_upgrade_times_out_when_the_peer_never_finishes_headers() {
+        let (client, mut peer) = tokio::io::duplex(1024);
+        let (read, mut write) = tokio::io::split(client);
+        let mut reader = BufReader::new(read);
+        peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n").await.unwrap();
+        let result = upgrade_websocket(
+            &mut reader, &mut write, "relay.example", "/apiws",
+            Instant::now() + Duration::from_millis(50),
+        ).await;
+        assert!(matches!(result, Err(WsError::Timeout)));
+    }
+
+    #[tokio::test]
+    async fn close_releases_the_socket_even_when_a_writer_holds_the_lock() {
+        let (ws, mut peer) = test_socket().await;
+        let _held = ws.writer.lock().await;
+        tokio::time::timeout(Duration::from_secs(3), ws.close()).await.unwrap();
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn peer_close_and_repeated_close_release_transport_without_extra_frames() {

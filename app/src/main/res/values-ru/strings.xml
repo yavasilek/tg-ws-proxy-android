@@ -131,8 +131,8 @@
     <string name="engine_h2">HTTP/2 для медиатрафика</string>
     <string name="engine_h2_unavailable">HTTP/2 требует Cloudflare, TLS и обычные датацентры.</string>
     <string name="engine_no_secure">Порт 80 для Cloudflare</string>
-    <string name="engine_cf_port80_fallback">Резерв Cloudflare CDN на порту 80</string>
-    <string name="engine_cf_port80_fallback_help">После двух таймаутов на 443 пробует порт 80 без TLS и HTTP/2 для медиа. При смене сети снова начинает с 443.</string>
+    <string name="engine_cf_port80_fallback">Резерв Cloudflare на порту 80</string>
+    <string name="engine_cf_port80_fallback_help">CDN и Workers могут переключиться на порт 80 без TLS после таймаутов на 443. На порту 80 недоступен HTTP/2 для медиа. При смене сети снова используется 443.</string>
     <string name="engine_workers">Домены Cloudflare Worker</string>
     <string name="engine_workers_help">Необязательно. Разделяйте домены пробелами или запятыми.</string>
     <string name="engine_fake_tls">Домен Fake TLS</string>

@@ -12,9 +12,9 @@ android {
     defaultConfig {
         applicationId = "com.yavasilek.tgwsproxy"
         targetSdk = 35
-        versionCode = 135
-        versionName = "1.3.5"
-        buildConfigField("String", "UPSTREAM_VERSION", "\"1.11.4\"")
+        versionCode = 136
+        versionName = "1.3.6"
+        buildConfigField("String", "UPSTREAM_VERSION", "\"1.12.0\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

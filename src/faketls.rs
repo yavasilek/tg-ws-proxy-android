@@ -561,7 +561,7 @@ pub async fn server_handshake(
     }
 }
 
-async fn proxy_to_masking_domain(conn: TcpStream, initial: Vec<u8>, domain: &str, label: &str) {
+async fn proxy_to_masking_domain(mut conn: TcpStream, initial: Vec<u8>, domain: &str, label: &str) {
     let upstream = match tokio::time::timeout(
         MASKING_CONNECT_TIMEOUT,
         TcpStream::connect((domain, 443u16)),
@@ -582,23 +582,12 @@ async fn proxy_to_masking_domain(conn: TcpStream, initial: Vec<u8>, domain: &str
     STATS.connections_masked.fetch_add(1, Ordering::Relaxed);
 
     let mut upstream = upstream;
-    if upstream.write_all(&initial).await.is_err() {
+    let sent = tokio::time::timeout(MASKING_CONNECT_TIMEOUT, upstream.write_all(&initial)).await;
+    if !matches!(sent, Ok(Ok(()))) {
         return;
     }
 
-    let (mut c_read, mut c_write) = tokio::io::split(conn);
-    let (mut u_read, mut u_write) = tokio::io::split(upstream);
-
-    let up = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut c_read, &mut u_write).await;
-        let _ = u_write.shutdown().await;
-    });
-    let down = tokio::spawn(async move {
-        let _ = tokio::io::copy(&mut u_read, &mut c_write).await;
-        let _ = c_write.shutdown().await;
-    });
-
-    let _ = tokio::join!(up, down);
+    let _ = tokio::io::copy_bidirectional(&mut conn, &mut upstream).await;
 }
 
 #[cfg(test)]

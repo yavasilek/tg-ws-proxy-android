@@ -19,6 +19,9 @@ data class EngineOptions(
         put("cfPort80Fallback", cfPort80Fallback)
     }.toString()
 
+    fun supportsCfPort80Fallback(cfEnabled: Boolean): Boolean =
+        (cfEnabled || workers.isNotBlank()) && !noSecure && !testDc
+
     fun invalidWorkers(): Boolean = workers.split(Regex("[,;\\s]+"))
         .filter { it.isNotBlank() }.any { !isDomain(it) }
 

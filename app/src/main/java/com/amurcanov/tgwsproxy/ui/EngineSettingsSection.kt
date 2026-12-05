@@ -49,7 +49,7 @@ fun EngineSettingsSection(store: SettingsStore, running: Boolean, cfEnabled: Boo
         EngineSwitch(
             stringResource(R.string.engine_cf_port80_fallback),
             options.cfPort80Fallback,
-            !running && cfEnabled && !options.noSecure && !options.testDc
+            !running && options.supportsCfPort80Fallback(cfEnabled)
         ) { save(options.copy(cfPort80Fallback = it)) }
         Text(
             stringResource(R.string.engine_cf_port80_fallback_help),

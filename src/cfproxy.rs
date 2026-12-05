@@ -2,6 +2,7 @@ use crate::config::*;
 use crate::ws::{is_http_status_error, ws_connect_detailed, RawWebSocket, WsConnectError, WsError};
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -302,33 +303,27 @@ pub fn init_cfproxy_domains() {
     }
 }
 
-pub fn start_cfproxy_refresh(cancel: tokio_util::sync::CancellationToken) {
+pub async fn refresh_cfproxy_domains() {
     // Порт proxy/config.py::start_cfproxy_domain_refresh: сначала пробуем
     // обновить сразу (до 3 попыток), затем раз в час фоновым таском.
     // На мобиле уважаем свежесть дискового кеша для первой попытки.
-    if !should_refresh_cfproxy_domains() {
+    if should_refresh_cfproxy_domains() {
+        for _ in 0..3 {
+            if try_refresh_cfproxy_domains().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+        if CFPROXY.read().domains.is_empty() {
+            ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
+        }
+    } else {
         ldebug!(" CF: кеш свежий, откладываю обновление списка на час");
     }
-    tokio::spawn(async move {
-        let refresh = async {
-            if should_refresh_cfproxy_domains() {
-                for _ in 0..3 {
-                    if try_refresh_cfproxy_domains().await {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-                if CFPROXY.read().domains.is_empty() {
-                    ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
-                }
-            }
-            loop {
-                tokio::time::sleep(CFPROXY_REFRESH_INTERVAL).await;
-                try_refresh_cfproxy_domains().await;
-            }
-        };
-        tokio::select! { _=cancel.cancelled()=>{}, _=refresh=>{} }
-    });
+    loop {
+        tokio::time::sleep(CFPROXY_REFRESH_INTERVAL).await;
+        try_refresh_cfproxy_domains().await;
+    }
 }
 
 pub async fn try_refresh_cfproxy_domains() -> bool {
@@ -476,85 +471,50 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
         .build()
         .ok()?;
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(endpoints.len() + 1);
-    let mut tasks = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
 
     for u in endpoints {
         let client = client.clone();
         let domain = domain.to_string();
-        let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let full = format!("{}?name={}&type=A", u, domain);
-            if let Ok(resp) = client
-                .get(&full)
+        tasks.spawn(async move {
+            let response = client
+                .get(u)
+                .query(&[("name", domain.as_str()), ("type", "A")])
                 .header("Accept", "application/dns-json")
                 .send()
                 .await
-            {
-                if resp.status().as_u16() == 200 {
-                    if let Ok(r) = resp.json::<DohResponse>().await {
-                        for ans in r.answer {
-                            if ans.type_ == 1 {
-                                let _ = tx.send(Some(ans.data)).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            let _ = tx.send(None).await;
-        }));
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            response.json::<DohResponse>().await.ok()?.answer.into_iter()
+                .find(|answer| answer.type_ == 1 && answer.data.parse::<std::net::Ipv4Addr>().is_ok())
+                .map(|answer| answer.data)
+        });
     }
 
     // UDP-резолв через системный resolver как дополнительный кандидат
     {
-        let domain2 = domain.to_string();
-        let tx = tx.clone();
-        tasks.push(tokio::spawn(async move {
-            let host = format!("{}:443", domain2);
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(host))
-                    .await
-            {
-                let ips: Vec<String> = addrs.map(|a| a.ip().to_string()).collect();
-                let p = pick_preferred_ip(&ips);
-                if !p.is_empty() {
-                    let _ = tx.send(Some(p)).await;
-                    return;
-                }
-            }
-            let _ = tx.send(None).await;
-        }));
+        let domain = domain.to_owned();
+        tasks.spawn(async move {
+            let addrs = tokio::net::lookup_host((domain.as_str(), 443)).await.ok()?;
+            let ips: Vec<String> = addrs.map(|address| address.ip().to_string()).collect();
+            let preferred = pick_preferred_ip(&ips);
+            (!preferred.is_empty()).then_some(preferred)
+        });
     }
 
-    drop(tx); // Чтобы rx.recv() завершился, когда все таски завершатся
-
-    let deadline = tokio::time::sleep(Duration::from_millis(1500));
-    tokio::pin!(deadline);
-
-    let mut final_ip = None;
-    loop {
-        tokio::select! {
-            _ = &mut deadline => {
-                break;
-            }
-            msg = rx.recv() => {
-                match msg {
-                    Some(Some(ip)) => {
-                        final_ip = Some(ip);
-                        break;
-                    }
-                    Some(None) => {} // Таска ничего не нашла
-                    None => break,   // Все таски завершились
-                }
+    let final_ip = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(Some(ip)) = result {
+                return Some(ip);
             }
         }
-    }
-
-    // Отменяем все незавершенные фоновые таски (исправление утечки)
-    for t in tasks {
-        t.abort();
-    }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    tasks.shutdown().await;
 
     if let Some(ip) = &final_ip {
         DOH_CACHE.write().insert(
@@ -570,22 +530,14 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
 // cfConnectDomain
 // ---------------------------------------------------------------------------
 
-fn new_timed_attempt_timeout(base: Duration, phase: Duration) -> Duration {
-    let mut eff = base;
-    if eff <= Duration::ZERO {
-        eff = Duration::from_secs(5);
-    }
-    if eff > phase {
-        eff = phase;
-    }
-    eff
-}
+const CF_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 
 // Kept in ProxyPools so Android's network recovery starts a fresh TLS preference.
 pub(crate) struct CfPort80Fallback {
     enabled: bool,
     prefer_port80: AtomicBool,
     probe: tokio::sync::Mutex<()>,
+    timeouts: parking_lot::Mutex<HashMap<String, [Option<Instant>; 2]>>,
 }
 
 impl CfPort80Fallback {
@@ -594,6 +546,7 @@ impl CfPort80Fallback {
             enabled,
             prefer_port80: AtomicBool::new(false),
             probe: tokio::sync::Mutex::new(()),
+            timeouts: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -601,58 +554,95 @@ impl CfPort80Fallback {
         !DISABLE_SECURE.load(Ordering::Relaxed) && !self.prefer_port80.load(Ordering::Relaxed)
     }
 
-    fn probe_after_timeouts(
-        &self,
-        hostname_error: &WsError,
-        ip_error: &WsError,
-    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
-        if self.enabled && hostname_error.is_timeout() && ip_error.is_timeout() {
-            self.probe.try_lock().ok()
-        } else {
-            None
+    pub(crate) fn is_cooling(&self, base: &str, secure: bool) -> bool {
+        self.timeouts
+            .lock()
+            .get(base)
+            .and_then(|deadlines| deadlines[usize::from(secure)])
+            .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    fn cool_after_timeout(&self, base: &str, secure: bool) {
+        let now = Instant::now();
+        let mut timeouts = self.timeouts.lock();
+        timeouts.retain(|_, deadlines| deadlines.iter().flatten().any(|&deadline| now < deadline));
+        let deadline = &mut timeouts.entry(base.to_owned()).or_default()[usize::from(secure)];
+        if deadline.is_none_or(|deadline| now >= deadline) {
+            *deadline = Some(now + CF_TIMEOUT_COOLDOWN);
+            ldebug!(" CF {} port={} timeout cooldown 30s", base, if secure { 443 } else { 80 });
         }
     }
 
-    pub(crate) fn remember_port80(&self) -> bool {
-        self.enabled
-            && !DISABLE_SECURE.load(Ordering::Relaxed)
-            && !self.prefer_port80.swap(true, Ordering::Relaxed)
+    pub(crate) fn remember_transport(&self, secure: bool) {
+        if self.enabled && !DISABLE_SECURE.load(Ordering::Relaxed) {
+            let prefers_port80 = !secure;
+            if self.prefer_port80.swap(prefers_port80, Ordering::Relaxed) != prefers_port80 {
+                linfo!(" CF selected port={} for this network", if secure { 443 } else { 80 });
+            }
+        }
     }
 }
 
+pub(crate) struct CfDial {
+    pub result: Result<RawWebSocket, WsConnectError>,
+    pub via_doh: bool,
+    pub only_timeouts: bool,
+}
+
 pub(crate) async fn cf_connect_domain(
+    base_domain: &str,
     domain: &str,
     path: &str,
-    timeout: f64,
     fallback: &CfPort80Fallback,
-) -> (Result<RawWebSocket, WsConnectError>, String) {
+) -> Option<CfDial> {
     let path = if path.is_empty() { "/apiws" } else { path };
-    let phase_timeout = crate::ws::ws_connect_timeout(timeout).min(CFPROXY_DIAL_PHASE_TIMEOUT);
-    let secure = fallback.use_tls();
-    let host_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-    let host_error = match ws_connect_detailed(domain, domain, path, host_timeout, None, secure).await {
-        Ok(ws) => return (Ok(ws), String::new()),
-        Err(e) if is_http_status_error(&e.cause, 429) => return (Err(e), String::new()),
+    let first = fallback.use_tls();
+    let alternate = fallback.enabled && !DISABLE_SECURE.load(Ordering::Relaxed);
+    let mut failed = None;
+    for secure in [first, !first].into_iter().take(if alternate { 2 } else { 1 }) {
+        if fallback.is_cooling(base_domain, secure) {
+            continue;
+        }
+        let _probe = if !secure && first {
+            let Ok(probe) = fallback.probe.try_lock() else { break };
+            ldebug!(" CF {} trying port 80 after TLS timeouts", domain);
+            Some(probe)
+        } else {
+            None
+        };
+        let dial = connect_cf_host(domain, path, CFPROXY_DIAL_PHASE_TIMEOUT, secure).await;
+        // Keep the Android rule that downgrading CDN TLS requires timeouts
+        // through both DNS routes. A timed-out plain dial can retry with TLS.
+        let timed_out = dial.only_timeouts && (!secure || dial.via_doh);
+        if !timed_out {
+            return Some(dial);
+        }
+        fallback.cool_after_timeout(base_domain, secure);
+        failed = Some(dial);
+    }
+    failed
+}
+
+pub(crate) async fn connect_cf_host(
+    domain: &str, path: &str, timeout: Duration, secure: bool,
+) -> CfDial {
+    let first = ws_connect_detailed(domain, domain, path, timeout, None, secure).await;
+    let host_error = match first {
+        Ok(_) => return CfDial { result: first, via_doh: false, only_timeouts: false },
+        Err(ref error) if is_http_status_error(&error.cause, 429) => {
+            return CfDial { result: first, via_doh: false, only_timeouts: false };
+        }
         Err(e) => e,
     };
+    let host_timed_out = host_error.cause.is_timeout();
     let Some(resolved_ip) = resolve_doh(domain).await.filter(|ip| !ip.is_empty()) else {
-        ldebug!(" CF DNS {} -> no result", domain);
-        return (Err(host_error), String::new());
+        return CfDial { result: Err(host_error), via_doh: false, only_timeouts: host_timed_out };
     };
-    ldebug!(" CF {} port={} stage={}: {}. DNS -> {}", domain, host_error.port,
-        host_error.stage, host_error.cause.compact(), resolved_ip);
-    let ip_timeout = new_timed_attempt_timeout(phase_timeout, phase_timeout);
-    let result = ws_connect_detailed(&resolved_ip, domain, path, ip_timeout, None, secure).await;
-    let probe = match &result {
-        Err(e) if secure => fallback.probe_after_timeouts(&host_error.cause, &e.cause),
-        _ => None,
-    };
-    if let Some(_probe) = probe {
-        linfo!(" CF {} port=443 timed out twice; trying port=80 without TLS", domain);
-        let plain = ws_connect_detailed(&resolved_ip, domain, path, ip_timeout, None, false).await;
-        return (plain, resolved_ip);
-    }
-    (result, resolved_ip)
+    ldebug!(" CF port={} stage={}: {}; trying DNS fallback", host_error.port,
+        host_error.stage, host_error.cause.compact());
+    let result = ws_connect_detailed(&resolved_ip, domain, path, timeout, None, secure).await;
+    let only_timeouts = host_timed_out && result.as_ref().is_err_and(|error| error.cause.is_timeout());
+    CfDial { result, via_doh: true, only_timeouts }
 }
 
 pub fn log_cf_conn_error(msg: &str, err: &WsError) {
@@ -676,32 +666,30 @@ pub fn set_active_domain_and_save(_chosen: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Error, ErrorKind};
 
     #[test]
-    fn port80_probe_requires_opt_in_and_two_timeouts() {
-        let timeout = WsError::Timeout;
-        let io_timeout = WsError::Io(Error::from(ErrorKind::TimedOut));
-        let tls_error = WsError::Io(Error::new(ErrorKind::InvalidData, "certificate rejected"));
-        let disabled = CfPort80Fallback::new(false);
-        assert!(disabled.probe_after_timeouts(&timeout, &io_timeout).is_none());
-
-        let enabled = CfPort80Fallback::new(true);
-        assert!(enabled.probe_after_timeouts(&tls_error, &timeout).is_none());
-        assert!(enabled.probe_after_timeouts(&timeout, &tls_error).is_none());
-        let probe = enabled.probe_after_timeouts(&timeout, &io_timeout).unwrap();
-        assert!(enabled.probe_after_timeouts(&timeout, &timeout).is_none());
-        drop(probe);
-        assert!(enabled.probe_after_timeouts(&timeout, &timeout).is_some());
+    fn timeout_cooldown_is_shared_by_base_domain_but_separate_for_each_port() {
+        let fallback = CfPort80Fallback::new(true);
+        fallback.cool_after_timeout("relay.example", true);
+        assert!(fallback.is_cooling("relay.example", true));
+        assert!(!fallback.is_cooling("relay.example", false));
+        assert!(!fallback.is_cooling("other.example", true));
+        assert!(!CfPort80Fallback::new(true).is_cooling("relay.example", true));
+        fallback.timeouts.lock().get_mut("relay.example").unwrap()[1] = Some(Instant::now());
+        assert!(!fallback.is_cooling("relay.example", true));
     }
 
     #[test]
-    fn successful_port80_preference_lasts_only_for_the_current_proxy() {
+    fn successful_port80_preference_respects_opt_in_and_resets_on_restart_or_tls_success() {
+        let disabled = CfPort80Fallback::new(false);
+        disabled.remember_transport(false);
+        assert!(disabled.use_tls());
         let fallback = CfPort80Fallback::new(true);
         assert!(fallback.use_tls());
-        assert!(fallback.remember_port80());
+        fallback.remember_transport(false);
         assert!(!fallback.use_tls());
-        assert!(!fallback.remember_port80());
         assert!(CfPort80Fallback::new(true).use_tls());
+        fallback.remember_transport(true);
+        assert!(fallback.use_tls());
     }
 }
