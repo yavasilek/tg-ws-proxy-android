@@ -1,2 +1,3 @@
 - IF changing GitHub Actions triggers, draft PR checks or full pre-publication verification -> read [[.github/CI.md]]
 - IF updating the Android Rust engine from Flowseal or verifying a release checkpoint -> read [[UPSTREAM.md]]
+- IF changing the Android in-app update flow or the APK naming convention -> read [[README.md]]

@@ -261,7 +261,7 @@ fun InfoTab(settingsStore: SettingsStore) {
                     isCheckingUpdates = true
                     scope.launch {
                         val checkedAt = System.currentTimeMillis()
-                        val release = fetchLatestReleaseInfo(currentVersion)
+                        val release = fetchLatestReleaseInfo()
                         settingsStore.saveUpdateState(
                             lastCheckAt = checkedAt,
                             latestVersion = release?.versionTag ?: "",
@@ -410,7 +410,6 @@ fun InfoTab(settingsStore: SettingsStore) {
                         action = UPDATE_DIALOG_ACTION_UPDATE,
                         actedAt = System.currentTimeMillis()
                     )
-                    openUrlInBrowser(context, release.releaseUrl)
                 }
             }
         )

@@ -16,12 +16,19 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -29,7 +36,13 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.amurcanov.tgwsproxy.AppReleaseInfo
-import com.amurcanov.tgwsproxy.RemoteVersionSource
+import com.amurcanov.tgwsproxy.R
+import com.amurcanov.tgwsproxy.downloadUpdate
+import com.amurcanov.tgwsproxy.openUpdateInstaller
+import com.amurcanov.tgwsproxy.updateInstallPermission
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 @Composable
 fun AppUpdateDialog(
@@ -37,14 +50,11 @@ fun AppUpdateDialog(
     onPostpone: () -> Unit,
     onUpdate: () -> Unit
 ) {
-    val isTagOnly = release.source == RemoteVersionSource.Tag
-    val title = if (isTagOnly) stringResource(com.amurcanov.tgwsproxy.R.string.update_new_tag_title) else stringResource(com.amurcanov.tgwsproxy.R.string.update_available_title)
-    val description = if (isTagOnly) {
-        stringResource(com.amurcanov.tgwsproxy.R.string.update_new_tag_description, release.versionTag)
-    } else {
-        stringResource(com.amurcanov.tgwsproxy.R.string.update_available_description, release.versionTag)
-    }
-    val actionLabel = stringResource(com.amurcanov.tgwsproxy.R.string.update_action)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var apk by remember(release) { mutableStateOf<File?>(null) }
+    var progress by remember(release) { mutableStateOf<Int?>(null) }
+    var message by remember(release) { mutableStateOf<Int?>(null) }
 
     Dialog(
         onDismissRequest = {},
@@ -76,7 +86,7 @@ fun AppUpdateDialog(
                     Spacer(Modifier.width(10.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = title,
+                            text = stringResource(R.string.update_available_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
@@ -91,11 +101,16 @@ fun AppUpdateDialog(
                 }
 
                 Text(
-                    text = description,
+                    text = stringResource(R.string.update_available_description, release.versionTag),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 20.sp
                 )
+                progress?.let { percent ->
+                    LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
+                    Text(stringResource(R.string.update_download_progress, percent))
+                }
+                message?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall) }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
@@ -117,14 +132,47 @@ fun AppUpdateDialog(
                     }
 
                     Button(
-                        onClick = onUpdate,
+                        enabled = progress == null,
+                        onClick = {
+                            message = null
+                            val file = apk
+                            if (file != null && file.isFile) {
+                                try {
+                                    val permission = updateInstallPermission(context)
+                                    if (permission != null) {
+                                        message = R.string.update_install_permission
+                                        context.startActivity(permission)
+                                    } else {
+                                        openUpdateInstaller(context, file)
+                                        onUpdate()
+                                    }
+                                } catch (_: Exception) {
+                                    message = R.string.update_installer_failed
+                                }
+                            } else {
+                                apk = null
+                                progress = 0
+                                scope.launch {
+                                    try {
+                                        apk = downloadUpdate(context, release) { progress = it }
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (error: Exception) {
+                                        android.util.Log.w("TgWsProxy", "APK update failed", error)
+                                        message = R.string.update_download_failed
+                                    } finally {
+                                        progress = null
+                                    }
+                                }
+                            }
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp),
                         shape = RoundedCornerShape(22.dp)
                     ) {
                         Text(
-                            text = actionLabel,
+                            text = stringResource(if (apk == null) R.string.update_action else R.string.update_install),
                             fontWeight = FontWeight.Bold
                         )
                     }

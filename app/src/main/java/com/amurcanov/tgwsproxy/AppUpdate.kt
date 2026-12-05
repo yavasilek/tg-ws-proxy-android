@@ -14,10 +14,6 @@ const val DEFAULT_UPDATE_CHECK_INTERVAL_HOURS = 12
 private const val UPDATE_LOG_TAG = "TgWsProxy"
 private const val GITHUB_RELEASES_URL = "https://api.github.com/repos/yavasilek/tg-ws-proxy-android/releases?per_page=30"
 private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/yavasilek/tg-ws-proxy-android/releases/latest"
-private const val GITHUB_LATEST_RELEASE_WEB_URL = "https://github.com/yavasilek/tg-ws-proxy-android/releases/latest"
-private const val GITHUB_RELEASE_TAG_URL_PREFIX = "https://github.com/yavasilek/tg-ws-proxy-android/releases/tag/"
-private const val GITHUB_TAGS_URL = "https://api.github.com/repos/yavasilek/tg-ws-proxy-android/tags?per_page=100"
-private const val GITHUB_TAG_TREE_URL_PREFIX = "https://github.com/yavasilek/tg-ws-proxy-android/tree/"
 private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 @Volatile
@@ -46,30 +42,16 @@ fun updateIntervalLabel(hours: Int): String = when (hours) {
 
 data class AppReleaseInfo(
     val versionTag: String,
-    val releaseUrl: String,
-    val source: RemoteVersionSource
+    val apkUrl: String,
+    val size: Long,
+    val sha256: String
 )
-
-enum class RemoteVersionSource {
-    Release,
-    Tag
-}
 
 const val UPDATE_DIALOG_ACTION_POSTPONED = "postponed"
 const val UPDATE_DIALOG_ACTION_UPDATE = "update"
 
-suspend fun fetchLatestReleaseInfo(localVersion: String? = null): AppReleaseInfo? = withContext(Dispatchers.IO) {
-    val latestRelease = fetchReleaseFromLatestWebRedirect()
-        ?: fetchReleaseFromLatestEndpoint()
-        ?: fetchLatestStableReleaseFromList()
-    val latestTag = fetchLatestTagFromList()
-
-    when {
-        latestRelease == null -> latestTag
-        latestTag == null -> latestRelease
-        isNewerVersion(latestRelease.versionTag, latestTag.versionTag) -> latestTag
-        else -> latestRelease
-    }
+suspend fun fetchLatestReleaseInfo(): AppReleaseInfo? = withContext(Dispatchers.IO) {
+    fetchReleaseFromLatestEndpoint() ?: fetchLatestStableReleaseFromList()
 }
 
 fun isNewerVersion(local: String, remote: String): Boolean {
@@ -112,34 +94,6 @@ private fun fetchLatestStableReleaseFromList(): AppReleaseInfo? {
     return bestRelease
 }
 
-private fun fetchLatestTagFromList(): AppReleaseInfo? {
-    val response = fetchGitHubApi(GITHUB_TAGS_URL) ?: return null
-    val tags = try {
-        JSONArray(response)
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: failed to parse tags list", e)
-        return null
-    }
-
-    var bestTag: AppReleaseInfo? = null
-    for (i in 0 until tags.length()) {
-        val json = tags.optJSONObject(i) ?: continue
-        val tagName = normalizeVersionTag(json.optString("name"))
-        if (tagName.isBlank()) continue
-
-        val tag = AppReleaseInfo(
-            versionTag = tagName,
-            releaseUrl = "$GITHUB_TAG_TREE_URL_PREFIX$tagName",
-            source = RemoteVersionSource.Tag
-        )
-        if (bestTag == null || isNewerVersion(bestTag.versionTag, tag.versionTag)) {
-            bestTag = tag
-        }
-    }
-
-    return bestTag
-}
-
 private fun fetchReleaseFromLatestEndpoint(): AppReleaseInfo? {
     val response = fetchGitHubApi(GITHUB_LATEST_RELEASE_URL) ?: return null
     val json = try {
@@ -150,54 +104,6 @@ private fun fetchReleaseFromLatestEndpoint(): AppReleaseInfo? {
     }
 
     return json.toAppReleaseInfo()
-}
-
-private fun fetchReleaseFromLatestWebRedirect(): AppReleaseInfo? {
-    var conn: HttpURLConnection? = null
-    return try {
-        conn = URL(GITHUB_LATEST_RELEASE_WEB_URL).openConnection() as HttpURLConnection
-        applyNoCacheHeaders(conn)
-        conn.instanceFollowRedirects = false
-        conn.requestMethod = "GET"
-        conn.setRequestProperty("Accept", "text/html,*/*")
-        conn.setRequestProperty("User-Agent", "TGWSProxyAndroid/${BuildConfig.VERSION_NAME}")
-        conn.connectTimeout = 8_000
-        conn.readTimeout = 8_000
-
-        val responseCode = conn.responseCode
-        val location = conn.getHeaderField("Location")
-        if (!location.isNullOrBlank()) {
-            val releaseUrl = URL(URL(GITHUB_LATEST_RELEASE_WEB_URL), location).toString()
-            val versionTag = extractTagFromReleaseUrl(releaseUrl)
-            if (!versionTag.isNullOrBlank()) {
-                return AppReleaseInfo(
-                    versionTag = versionTag,
-                    releaseUrl = releaseUrl,
-                    source = RemoteVersionSource.Release
-                )
-            }
-        }
-
-        if (responseCode in 200..299) {
-            val response = conn.inputStream.bufferedReader().use { it.readText() }
-            val versionTag = Regex("/releases/tag/([^\"?#<]+)").find(response)?.groupValues?.getOrNull(1)
-            if (!versionTag.isNullOrBlank()) {
-                return AppReleaseInfo(
-                    versionTag = versionTag,
-                    releaseUrl = "$GITHUB_RELEASE_TAG_URL_PREFIX$versionTag",
-                    source = RemoteVersionSource.Release
-                )
-            }
-        }
-
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub web fallback returned $responseCode")
-        null
-    } catch (e: Exception) {
-        Log.w(UPDATE_LOG_TAG, "[WARN] Update check: GitHub web fallback failed", e)
-        null
-    } finally {
-        conn?.disconnect()
-    }
 }
 
 private fun fetchGitHubApi(url: String): String? {
@@ -305,39 +211,27 @@ private fun noteGitHubApiCooldown(conn: HttpURLConnection, responseCode: Int, re
     }
 }
 
-private fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
-    val versionTag = normalizeVersionTag(optString("tag_name"))
-    val releaseUrl = optString("html_url").trim()
-    if (versionTag.isBlank() || releaseUrl.isBlank()) return null
-
-    return AppReleaseInfo(
-        versionTag = versionTag,
-        releaseUrl = releaseUrl,
-        source = RemoteVersionSource.Release
-    )
+internal fun JSONObject.toAppReleaseInfo(): AppReleaseInfo? {
+    if (optBoolean("draft") || optBoolean("prerelease")) return null
+    val tag = optString("tag_name")
+    if (!Regex("v[0-9]+[.][0-9]+[.][0-9]+").matches(tag)) return null
+    val assetName = "tg-ws-proxy-android-${tag.removePrefix("v")}-universal.apk"
+    val downloadUrl = "https://github.com/yavasilek/tg-ws-proxy-android/releases/download/$tag/$assetName"
+    val assets = optJSONArray("assets") ?: return null
+    for (index in 0 until assets.length()) {
+        val asset = assets.optJSONObject(index) ?: continue
+        if (asset.optString("name") != assetName || asset.optString("state") != "uploaded" ||
+            asset.optString("browser_download_url") != downloadUrl
+        ) continue
+        val digest = asset.optString("digest").removePrefix("sha256:")
+        val size = asset.optLong("size")
+        if (!Regex("[0-9a-f]{64}").matches(digest) || size !in 1L..MAX_UPDATE_APK_BYTES) continue
+        return AppReleaseInfo(tag, downloadUrl, size, digest)
+    }
+    return null
 }
 
 private fun versionParts(version: String): List<Int> {
     val normalized = VERSION_NUMBER_REGEX.find(version.trim())?.value ?: return emptyList()
     return normalized.split(".").mapNotNull { it.toIntOrNull() }
-}
-
-private fun normalizeVersionTag(version: String): String {
-    val trimmed = version.trim()
-    if (trimmed.isBlank()) return ""
-    return if (trimmed.startsWith("v", ignoreCase = true)) trimmed else "v$trimmed"
-}
-
-private fun extractTagFromReleaseUrl(releaseUrl: String): String? {
-    val marker = "/releases/tag/"
-    val index = releaseUrl.indexOf(marker)
-    if (index < 0) return null
-
-    return releaseUrl
-        .substring(index + marker.length)
-        .substringBefore("?")
-        .substringBefore("#")
-        .substringBefore("/")
-        .takeIf { it.isNotBlank() }
-        ?.let(::normalizeVersionTag)
 }

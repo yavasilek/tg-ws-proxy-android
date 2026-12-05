@@ -59,7 +59,6 @@ import com.amurcanov.tgwsproxy.ui.InfoTab
 import com.amurcanov.tgwsproxy.ui.LogsTab
 import com.amurcanov.tgwsproxy.ui.SettingsTab
 import com.amurcanov.tgwsproxy.ui.TgWsProxyTheme
-import com.amurcanov.tgwsproxy.ui.openUrlInBrowser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -205,7 +204,7 @@ fun MainContent(settingsStore: SettingsStore) {
         if (!isActive) return@LaunchedEffect
 
         val checkedAt = System.currentTimeMillis()
-        val release = fetchLatestReleaseInfo(currentVersion)
+        val release = fetchLatestReleaseInfo()
         settingsStore.saveUpdateState(
             lastCheckAt = checkedAt,
             latestVersion = release?.versionTag ?: "",
@@ -338,7 +337,6 @@ fun MainContent(settingsStore: SettingsStore) {
                         action = UPDATE_DIALOG_ACTION_UPDATE,
                         actedAt = System.currentTimeMillis()
                     )
-                    openUrlInBrowser(context, release.releaseUrl)
                 }
             }
         )
