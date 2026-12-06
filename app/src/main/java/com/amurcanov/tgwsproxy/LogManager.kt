@@ -13,7 +13,11 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 class ProxyApplication : Application() {
-    override fun onCreate() { super.onCreate(); LogManager.initialize(this) }
+    override fun onCreate() {
+        super.onCreate()
+        LogManager.initialize(this)
+        observeUpdateSchedule(this)
+    }
 }
 
 object AppLog {

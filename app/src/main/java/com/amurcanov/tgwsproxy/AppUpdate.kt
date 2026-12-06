@@ -3,6 +3,9 @@ package com.amurcanov.tgwsproxy
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +21,7 @@ private const val GITHUB_API_RATE_LIMIT_FALLBACK_MS = 30L * 60L * 1000L
 private val VERSION_NUMBER_REGEX = Regex("\\d+(?:\\.\\d+)*")
 @Volatile
 private var githubApiCooldownUntilMs = 0L
+private val updateCheckMutex = Mutex()
 
 fun updateIntervalHoursToMillis(hours: Int): Long? = when {
     hours <= 0 -> null
@@ -50,8 +54,39 @@ data class AppReleaseInfo(
 const val UPDATE_DIALOG_ACTION_POSTPONED = "postponed"
 const val UPDATE_DIALOG_ACTION_UPDATE = "update"
 
-suspend fun fetchLatestReleaseInfo(): AppReleaseInfo? = withContext(Dispatchers.IO) {
+private suspend fun fetchLatestReleaseInfo(): AppReleaseInfo? = withContext(Dispatchers.IO) {
     fetchReleaseFromLatestEndpoint() ?: fetchLatestStableReleaseFromList()
+}
+
+internal fun updateCheckDelay(lastCheckAt: Long, now: Long, intervalMillis: Long): Long =
+    if (lastCheckAt in 1L..now) (intervalMillis - (now - lastCheckAt)).coerceAtLeast(0L) else 0L
+
+internal suspend fun checkForAppUpdate(
+    context: Context,
+    settings: SettingsStore,
+    automatic: Boolean = false
+): AppReleaseInfo? = updateCheckMutex.withLock {
+    val checkedAt = System.currentTimeMillis()
+    if (automatic) {
+        val interval = updateIntervalHoursToMillis(settings.updateCheckIntervalHours.first())
+            ?: return@withLock null
+        if (updateCheckDelay(settings.updateLastCheckAt.first(), checkedAt, interval) > 0L) {
+            return@withLock null
+        }
+    }
+    val release = fetchLatestReleaseInfo()
+    settings.saveUpdateState(
+        lastCheckAt = checkedAt,
+        latestVersion = release?.versionTag.orEmpty(),
+        error = if (release == null) context.getString(R.string.update_check_failed_short) else ""
+    )
+    release
+}
+
+internal suspend fun shouldOfferUpdate(settings: SettingsStore, release: AppReleaseInfo): Boolean {
+    return isNewerVersion(BuildConfig.VERSION_NAME, release.versionTag) &&
+        (settings.updatePostponeVersion.first() != release.versionTag ||
+            System.currentTimeMillis() >= settings.updatePostponeUntil.first())
 }
 
 fun isNewerVersion(local: String, remote: String): Boolean {

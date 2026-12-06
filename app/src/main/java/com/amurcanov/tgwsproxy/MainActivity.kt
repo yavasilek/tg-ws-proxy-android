@@ -51,7 +51,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.first
 import com.amurcanov.tgwsproxy.ui.AppUpdateDialog
 import com.amurcanov.tgwsproxy.ui.ConnectionTab
 import com.amurcanov.tgwsproxy.ui.FloatingToolbar
@@ -73,6 +77,12 @@ import kotlin.math.sin
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
+    private var openUpdate by mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_OPEN_APP_UPDATE) openUpdate = true
+    }
 
     override fun attachBaseContext(newBase: Context) {
         val prefs = newBase.getSharedPreferences("lang_prefs", Context.MODE_PRIVATE)
@@ -90,6 +100,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        openUpdate = savedInstanceState == null && intent.action == ACTION_OPEN_APP_UPDATE
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -127,7 +138,7 @@ class MainActivity : ComponentActivity() {
                             color = Color.Transparent
                         ) {
                             Box {
-                                MainContent(settingsStore)
+                                MainContent(settingsStore, openUpdate) { openUpdate = false }
 
                                 FloatingToolbar(
                                     currentTheme = themeMode,
@@ -159,23 +170,17 @@ private data class NavItem(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainContent(settingsStore: SettingsStore) {
+fun MainContent(settingsStore: SettingsStore, openUpdate: Boolean, onUpdateOpened: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var dragTargetIndex by remember { mutableIntStateOf(-1) }
     var dragProgress by remember { mutableFloatStateOf(0f) }
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
-    val updatePostponeUntil by settingsStore.updatePostponeUntil.collectAsStateWithLifecycle(initialValue = 0L)
-    val updatePostponeVersion by settingsStore.updatePostponeVersion.collectAsStateWithLifecycle(initialValue = "")
     val updateCheckIntervalHours by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(
         initialValue = UPDATE_CHECK_NEVER
     )
-    val updateLastCheckAt by settingsStore.updateLastCheckAt.collectAsStateWithLifecycle(initialValue = 0L)
     var pendingRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
-    val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
-    val currentUpdatePostponeUntil by rememberUpdatedState(updatePostponeUntil)
-    val currentUpdatePostponeVersion by rememberUpdatedState(updatePostponeVersion)
     val navItems = listOf(
         NavItem(stringResource(R.string.nav_proxy), Icons.Default.PowerSettingsNew),
         NavItem(stringResource(R.string.settings), Icons.Default.Settings),
@@ -186,45 +191,32 @@ fun MainContent(settingsStore: SettingsStore) {
     val navOverlayReserve = safeBottomInset + 96.dp
 
 
-    LaunchedEffect(updateCheckIntervalHours, updateLastCheckAt) {
-        if (updateCheckIntervalHours == UPDATE_CHECK_NEVER) return@LaunchedEffect
-
-        val intervalMillis = updateIntervalHoursToMillis(updateCheckIntervalHours)
-            ?: updateIntervalHoursToMillis(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS)
-            ?: 12L * 60L * 60L * 1000L
-
-        if (updateLastCheckAt > 0L) {
-            val nextCheckAt = updateLastCheckAt + intervalMillis
-            val now = System.currentTimeMillis()
-            if (nextCheckAt > now) {
-                delay(nextCheckAt - now)
-            }
-        }
-
-        if (!isActive) return@LaunchedEffect
-
-        val checkedAt = System.currentTimeMillis()
-        val release = fetchLatestReleaseInfo()
-        settingsStore.saveUpdateState(
-            lastCheckAt = checkedAt,
-            latestVersion = release?.versionTag ?: "",
-            error = if (release == null) context.getString(R.string.update_check_failed_short) else ""
-        )
-
-        if (release == null) {
-            Log.w("TgWsProxy", "[WARN] Update check: no release info, local=$currentVersion")
-        } else {
-            val hasUpdate = isNewerVersion(currentVersion, release.versionTag)
-            val isPostponed =
-                currentUpdatePostponeVersion == release.versionTag && checkedAt < currentUpdatePostponeUntil
-            Log.i(
-                "TgWsProxy",
-                "Update check: local=$currentVersion remote=${release.versionTag} newer=$hasUpdate postponed=$isPostponed"
-            )
-
-            if (hasUpdate && !isPostponed) {
-                settingsStore.saveUpdateDialogShown(release.versionTag, checkedAt)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(openUpdate, lifecycle) {
+        if (!openUpdate) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val release = checkForAppUpdate(context, settingsStore)
+            if (release != null && isNewerVersion(BuildConfig.VERSION_NAME, release.versionTag)) {
                 pendingRelease = release
+            } else {
+                selectedTab = 3
+            }
+            onUpdateOpened()
+        }
+    }
+
+    LaunchedEffect(updateCheckIntervalHours, lifecycle, openUpdate) {
+        if (openUpdate) return@LaunchedEffect
+        val interval = updateIntervalHoursToMillis(updateCheckIntervalHours) ?: return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (isActive && settingsStore.updateCheckIntervalHours.first() == updateCheckIntervalHours) {
+                delay(updateCheckDelay(settingsStore.updateLastCheckAt.first(), System.currentTimeMillis(), interval))
+                val release = checkForAppUpdate(context, settingsStore, automatic = true)
+                if (release != null && shouldOfferUpdate(settingsStore, release)) {
+                    dismissUpdateNotification(context)
+                    pendingRelease = release
+                    settingsStore.saveUpdateDialogShown(release.versionTag, System.currentTimeMillis())
+                }
             }
         }
     }

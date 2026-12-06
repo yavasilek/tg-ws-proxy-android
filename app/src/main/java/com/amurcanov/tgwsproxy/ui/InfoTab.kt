@@ -86,7 +86,8 @@ import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
 import com.amurcanov.tgwsproxy.UPDATE_DIALOG_ACTION_POSTPONED
 import com.amurcanov.tgwsproxy.UPDATE_DIALOG_ACTION_UPDATE
-import com.amurcanov.tgwsproxy.fetchLatestReleaseInfo
+import com.amurcanov.tgwsproxy.checkForAppUpdate
+import com.amurcanov.tgwsproxy.dismissUpdateNotification
 import com.amurcanov.tgwsproxy.isNewerVersion
 import kotlin.math.PI
 import kotlin.math.cos
@@ -261,12 +262,7 @@ fun InfoTab(settingsStore: SettingsStore) {
                     isCheckingUpdates = true
                     scope.launch {
                         val checkedAt = System.currentTimeMillis()
-                        val release = fetchLatestReleaseInfo()
-                        settingsStore.saveUpdateState(
-                            lastCheckAt = checkedAt,
-                            latestVersion = release?.versionTag ?: "",
-                            error = if (release == null) context.getString(R.string.update_check_failed_short) else ""
-                        )
+                        val release = checkForAppUpdate(context, settingsStore)
                         isCheckingUpdates = false
 
                         if (release == null) {
@@ -281,6 +277,7 @@ fun InfoTab(settingsStore: SettingsStore) {
 
                         if (isNewerVersion(currentVersion, release.versionTag)) {
                             settingsStore.saveUpdateDialogShown(release.versionTag, checkedAt)
+                            dismissUpdateNotification(context)
                             pendingManualRelease = release
                         } else {
                             Toast.makeText(

@@ -7,6 +7,15 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class AppUpdateTest {
+    @Test fun automaticCheckIsDueAfterTheConfiguredInterval() {
+        val hour = 60 * 60 * 1000L
+        val now = 20 * hour
+        assertEquals(0L, updateCheckDelay(0L, now, 12 * hour))
+        assertEquals(0L, updateCheckDelay(now + hour, now, 12 * hour))
+        assertEquals(11 * hour, updateCheckDelay(now - hour, now, 12 * hour))
+        assertEquals(0L, updateCheckDelay(now - 12 * hour, now, 12 * hour))
+    }
+
     private val digest = "ab".repeat(32)
     private val url = "https://github.com/yavasilek/tg-ws-proxy-android/releases/download/v1.3.7/tg-ws-proxy-android-1.3.7-universal.apk"
 

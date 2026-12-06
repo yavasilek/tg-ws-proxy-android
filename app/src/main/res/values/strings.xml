@@ -98,6 +98,7 @@
     <string name="donate_android_author">You can donate to the author of this Android app here</string>
     <string name="donate_original_author">You can donate to the author of the original idea here</string>
     <string name="update_available_title">Update available</string>
+    <string name="update_notifications_channel">App updates</string>
     <string name="update_available_description">Download version %1$s from GitHub. Android will ask you to confirm installation.</string>
     <string name="update_action">Download</string>
     <string name="update_install">Install</string>

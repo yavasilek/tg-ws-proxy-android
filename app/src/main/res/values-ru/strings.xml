@@ -98,6 +98,7 @@
     <string name="donate_android_author">Задонатить автору данного андроид приложения вы можете тут</string>
     <string name="donate_original_author">Задонатить автору оригинальной идеи вы можете тут</string>
     <string name="update_available_title">Доступно обновление</string>
+    <string name="update_notifications_channel">Обновления приложения</string>
     <string name="update_available_description">Загрузите версию %1$s с GitHub. Android попросит подтвердить установку.</string>
     <string name="update_action">Скачать</string>
     <string name="update_install">Установить</string>
