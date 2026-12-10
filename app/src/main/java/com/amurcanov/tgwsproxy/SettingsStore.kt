@@ -1,6 +1,7 @@
 package com.amurcanov.tgwsproxy
 
 import android.content.Context
+import androidx.datastore.core.DataMigration
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -8,11 +9,35 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.toMutablePreferences
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "proxy_settings")
+private val engineKey = stringPreferencesKey("engine_options_v1")
+private val autoStartOnBootKey = booleanPreferencesKey("auto_start_on_boot")
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "proxy_settings",
+    produceMigrations = { context -> listOf(FreshInstallDefaults(context)) }
+)
+
+private class FreshInstallDefaults(private val context: Context) : DataMigration<Preferences> {
+    @Suppress("DEPRECATION")
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean {
+        if (currentData.asMap().isNotEmpty()) return false
+        val app = context.packageManager.getPackageInfo(context.packageName, 0)
+        return app.firstInstallTime == app.lastUpdateTime
+    }
+
+    override suspend fun migrate(currentData: Preferences): Preferences =
+        currentData.toMutablePreferences().apply {
+            this[autoStartOnBootKey] = true
+            this[engineKey] = EngineOptions(cfPort80Fallback = true).toJson()
+        }.toPreferences()
+
+    override suspend fun cleanUp() = Unit
+}
 
 class SettingsStore(private val context: Context) {
 
@@ -39,7 +64,6 @@ class SettingsStore(private val context: Context) {
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
-        val AUTO_START_ON_BOOT = booleanPreferencesKey("auto_start_on_boot")
         val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
         val LOG_SHOW_INFO = booleanPreferencesKey("log_show_info")
@@ -61,7 +85,6 @@ class SettingsStore(private val context: Context) {
         val DIRECT_DC_DEFAULTS_V2_MIGRATED = booleanPreferencesKey("direct_dc_defaults_v2_migrated")
     }
 
-    private val engineKey = stringPreferencesKey("engine_options_v1")
     val engineOptions: Flow<EngineOptions> = context.dataStore.data.map { EngineOptions.fromJson(it[engineKey] ?: "{}") }
     suspend fun saveEngineOptions(value: EngineOptions) { context.dataStore.edit { it[engineKey] = value.toJson() } }
     val isReady: Flow<Boolean> = context.dataStore.data.map { true }
@@ -88,7 +111,7 @@ class SettingsStore(private val context: Context) {
     val cfproxyEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CFPROXY_ENABLED] ?: true }
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
-    val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
+    val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[autoStartOnBootKey] ?: false }
     val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
 
     val logShowDebug: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_DEBUG] ?: false }
@@ -147,7 +170,7 @@ class SettingsStore(private val context: Context) {
     }
 
     suspend fun saveAutoStartOnBoot(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.AUTO_START_ON_BOOT] = enabled }
+        context.dataStore.edit { it[autoStartOnBootKey] = enabled }
     }
 
     suspend fun saveUpdatePostpone(version: String, until: Long) {
