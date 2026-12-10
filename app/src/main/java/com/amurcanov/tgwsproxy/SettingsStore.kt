@@ -24,15 +24,16 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
 private class FreshInstallDefaults(private val context: Context) : DataMigration<Preferences> {
     @Suppress("DEPRECATION")
     override suspend fun shouldMigrate(currentData: Preferences): Boolean {
-        if (currentData.asMap().isNotEmpty()) return false
+        if (autoStartOnBootKey in currentData && engineKey in currentData) return false
+        if (currentData.asMap().isEmpty()) return true
         val app = context.packageManager.getPackageInfo(context.packageName, 0)
         return app.firstInstallTime == app.lastUpdateTime
     }
 
     override suspend fun migrate(currentData: Preferences): Preferences =
         currentData.toMutablePreferences().apply {
-            this[autoStartOnBootKey] = true
-            this[engineKey] = EngineOptions(cfPort80Fallback = true).toJson()
+            if (autoStartOnBootKey !in this) this[autoStartOnBootKey] = true
+            if (engineKey !in this) this[engineKey] = EngineOptions(cfPort80Fallback = true).toJson()
         }.toPreferences()
 
     override suspend fun cleanUp() = Unit
