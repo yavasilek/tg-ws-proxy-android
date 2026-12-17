@@ -10,11 +10,14 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.Assume.assumeTrue
 import org.junit.runner.RunWith
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 
@@ -29,10 +32,11 @@ class ServiceRecoveryTest {
         assertTrue("Condition not reached within 15 seconds", condition())
     }
 
-    private fun command(action: String, port: Int = 1443) {
+    private fun command(action: String, port: Int = 1443, bindIp: String = "127.0.0.1") {
         instrumentation.runOnMainSync {
             val intent = Intent(context, ProxyService::class.java).setAction(action)
                 .putExtra(ProxyService.EXTRA_PORT, port)
+                .putExtra(ProxyService.EXTRA_BIND_IP, bindIp)
                 .putExtra(ProxyService.EXTRA_SECRET_KEY, "0123456789abcdef0123456789abcdef")
                 .putExtra(ProxyService.EXTRA_POOL_SIZE, 0)
                 .putExtra(ProxyService.EXTRA_CFPROXY_ENABLED, false)
@@ -59,6 +63,33 @@ class ServiceRecoveryTest {
         SystemClock.sleep(700)
         assertFalse(ProxyService.isRunning.value)
         ServerSocket(port).close()
+    }
+
+    @Test fun occupiedPortIsReportedWithoutChangingSettingsAndCanBeReused() {
+        val settings = SettingsStore(context)
+        val savedPort = runBlocking { settings.port.first() }
+        val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { listener ->
+            command(ProxyService.ACTION_START, listener.localPort)
+            await { !ProxyService.isRunning.value && ProxyService.connectionState.value == ConnectionState.PORT_IN_USE }
+            assertEquals(savedPort, runBlocking { settings.port.first() })
+            listener.localPort
+        }
+
+        instrumentation.waitForIdleSync()
+        command(ProxyService.ACTION_START, port)
+        await {
+            ProxyService.connectionState.value in setOf(
+                ConnectionState.READY, ConnectionState.UNVERIFIED, ConnectionState.NO_NETWORK
+            )
+        }
+        Socket("127.0.0.1", port).use { assertTrue(it.isConnected) }
+        assertEquals(savedPort, runBlocking { settings.port.first() })
+    }
+
+    @Test fun bindFailureWithNonlocalAddressIsNotAnOccupiedPort() {
+        val port = ServerSocket(0).use { it.localPort }
+        command(ProxyService.ACTION_START, port, bindIp = "192.0.2.1")
+        await { !ProxyService.isRunning.value && ProxyService.connectionState.value == ConnectionState.ERROR }
     }
 
     @Test fun restartingClosesOldClientsAndRebindsWithoutUnlockingSettings() {
@@ -155,7 +186,7 @@ class ServiceRecoveryTest {
         assertFalse(EngineOptions(bufferKb = 4097).isValid())
     }
 
-    @Test fun wifiToCellularRebuildsExistingConnections() {
+    @Test fun wifiToCellularClosesStaleClientsAndKeepsTheListenerSession() {
         assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
         val wifi = shell("settings get global wifi_on") != "0"
         val data = shell("settings get global mobile_data") != "0"
@@ -177,12 +208,18 @@ class ServiceRecoveryTest {
             val port = ServerSocket(0).use { it.localPort }
             command(ProxyService.ACTION_START, port)
             await { ProxyService.isVerifiedRunning.value }
+            repeat(4) { Socket("127.0.0.1", port).close() }
+            val totals = Regex("\\btotal=(\\d+)")
+            fun totalClients() = totals.find(NativeProxy.getStats().orEmpty())?.groupValues?.get(1)?.toInt() ?: 0
             Socket("127.0.0.1", port).use { client ->
                 client.soTimeout = 15_000
+                await { totalClients() >= 5 }
+                val before = totalClients()
                 shell("svc wifi disable")
                 await { snapshot.get()?.available == true && snapshot.get()?.route != route }
                 assertEquals(-1, client.getInputStream().read())
                 await { ProxyService.isVerifiedRunning.value }
+                assertTrue("Network refresh reset the proxy session", totalClients() >= before)
                 Socket("127.0.0.1", port).close()
             }
         } finally {

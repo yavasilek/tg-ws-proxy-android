@@ -31,6 +31,7 @@ x25519-dalek = { version = "2", features = ["static_secrets"] }
 bytes = "1"
 h2 = "0.4"
 http = "1"
+httpdate = "1"
 
 # HTTP-клиент для DoH/GitHub без TLS-дублирования: используем reqwest на rustls
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking", "http2", "stream"] }

@@ -11,6 +11,7 @@ interface ProxyLibrary : Library {
 
     fun StartProxy(host: String, port: Int, dcIps: String, secret: String, verbose: Int): Int
     fun StopProxy(): Int
+    fun RefreshProxyNetwork(): Int
     fun SetPoolSize(size: Int)
     fun SetBufferSizeKb(kb: Int)
     fun SetCfProxyCacheDir(cacheDir: String)
@@ -24,6 +25,9 @@ interface ProxyLibrary : Library {
     fun SetProxyProtocol(v: Int)
     fun GetSecretWithPrefix(): Pointer?
     fun GetStats(): Pointer?
+    fun BeginConnectionCheck(probeNetwork: Int): Long
+    fun ReadConnectionCheck(id: Long): Pointer?
+    fun CancelConnectionCheck(id: Long)
     fun DrainLogs(): Pointer?
     fun FreeString(p: Pointer)
 }
@@ -45,6 +49,8 @@ object NativeProxy {
         LogManager.captureNative()
         return result
     }
+
+    fun refreshProxyNetwork(): Int = ProxyLibrary.INSTANCE.RefreshProxyNetwork()
 
     fun setPoolSize(size: Int) {
         ProxyLibrary.INSTANCE.SetPoolSize(size)

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="autostart_help_background">Unlock your phone after restarting it. If the proxy still does not start, check that the app can run in the background.</string>
+    <string name="autostart_help_xiaomi">If your phone has a Background autostart setting, allow it for this app.</string>
+    <string name="autostart_help_huawei">If App launch settings are available, allow this app to launch automatically and run in the background.</string>
+    <string name="autostart_help_oem">Search your phone settings for Autostart and allow it for this app if available.</string>
+    <string name="autostart_help_samsung">Under Battery, check that this app is absent from the Sleeping apps and Deep sleeping apps lists.</string>
+    <string name="autostart_help_open_app_settings">Open app settings</string>
+    <string name="autostart_help_settings_unavailable">Could not open Android settings.</string>
+</resources>

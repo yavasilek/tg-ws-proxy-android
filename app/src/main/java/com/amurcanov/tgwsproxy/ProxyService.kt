@@ -18,11 +18,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 
-enum class ConnectionState { STOPPED, STARTING, NO_NETWORK, RECONNECTING, READY, UNVERIFIED, ERROR }
+enum class ConnectionState { STOPPED, STARTING, NO_NETWORK, RECONNECTING, READY, UNVERIFIED, PORT_IN_USE, ERROR }
 
 class ProxyService : Service() {
 
@@ -44,6 +45,7 @@ class ProxyService : Service() {
     private var monitor: NetworkMonitor? = null
     private var network = NetworkSnapshot(null, false, false)
     private var hasNetworkSnapshot = false
+    private var networkRevision = 0
 
     // Saved intent extras for restart on kill / onTaskRemoved
     private var lastBindIp: String = "127.0.0.1"
@@ -74,6 +76,8 @@ class ProxyService : Service() {
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "TG_WS_Proxy_Service_v4"
         private const val TAG = "ProxyService"
+        private const val START_RESULT_PORT_IN_USE = -4
+        private const val NETWORK_REFRESH_BUSY = -2
 
         // Bounded leases, renewed only while a client is active. Idle never holds the CPU.
         private const val WAKELOCK_TIMEOUT_MS = 30_000L
@@ -88,8 +92,8 @@ class ProxyService : Service() {
         val isVerifiedRunning: StateFlow<Boolean> = _isVerifiedRunning
         private val _connectionState = MutableStateFlow(ConnectionState.STOPPED)
         val connectionState: StateFlow<ConnectionState> = _connectionState
-        private val _cloudflarePort80 = MutableStateFlow(false)
-        val cloudflarePort80: StateFlow<Boolean> = _cloudflarePort80
+        private val _lastUpstreamRoute = MutableStateFlow<UpstreamRouteObservation?>(null)
+        internal val lastUpstreamRoute: StateFlow<UpstreamRouteObservation?> = _lastUpstreamRoute
     }
 
     override fun onCreate() {
@@ -137,20 +141,6 @@ class ProxyService : Service() {
         // and re-deliver the last intent, so we don't lose the config.
         return START_REDELIVER_INTENT
     }
-
-    private fun isPortAvailable(bindIp: String, port: Int): Boolean {
-        return try {
-            ServerSocket().use { socket ->
-                socket.reuseAddress = true
-                socket.bind(InetSocketAddress(InetAddress.getByName(bindIp), port))
-                true
-            }
-        } catch (_: Exception) {
-            // (Если надо, то тут может быть IOException или SecurityException) (IOException добавляет новый import так что "_", по-моему, лучше)
-            return false
-        }
-    }
-
 
     private fun startProxy(bindIp: String, port: Int, ips: String, poolSize: Int = 4,
                            cfEnabled: Boolean = true, cfPriority: Boolean = true,
@@ -204,11 +194,10 @@ class ProxyService : Service() {
 
     // All native start/stop calls are serialized. Late completions cannot undo a user stop.
     private suspend fun startEngine(token: Int) {
-        _cloudflarePort80.value = false
+        _lastUpstreamRoute.value = null
         acquireWakeLock()
         val result = try {
             withContext(Dispatchers.IO) {
-                check(isPortAvailable(lastBindIp, lastPort)) { getString(R.string.port_is_not_available, lastPort) }
                 val options = EngineOptions.fromJson(lastEngineOptions)
                 check(options.isValid()) { getString(R.string.invalid_network_settings) }
                 NativeProxy.setH2Enabled(options.h2)
@@ -237,15 +226,23 @@ class ProxyService : Service() {
         releaseWakeLock()
         if (!requested || token != generation) return
         if (result != 0) {
-            _connectionState.value = ConnectionState.ERROR
-            updateNotification(getString(R.string.status_service_error), force = true)
-            stopProxy(error = true)
+            if (result == START_RESULT_PORT_IN_USE) {
+                updateNotification(getString(R.string.port_is_not_available, lastPort), force = true)
+                stopProxy(ConnectionState.PORT_IN_USE)
+            } else {
+                updateNotification(getString(R.string.status_service_error), force = true)
+                stopProxy(ConnectionState.ERROR)
+            }
             return
         }
         engineReady = true
         recoveryPending = networkJob?.isActive == true && recoveryPending
         Log.i(TAG, "Proxy ready: listening on port $lastPort")
         publishConnectionState()
+        startStatsPolling(token)
+    }
+
+    private fun startStatsPolling(token: Int) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
             var active = 0
@@ -254,16 +251,24 @@ class ProxyService : Service() {
             while (isActive && requested && token == generation) {
                 try {
                     if (engineReady) {
+                        val observedNetwork = networkRevision
+                        val observeRoute = network.available && !recoveryPending
                         val raw = withContext(Dispatchers.IO) { NativeProxy.getStats() }
                         if (raw != null && token == generation && requested) {
                             active = extractStat(raw, "active=").toIntOrNull() ?: 0
-                            _cloudflarePort80.value = extractStat(raw, "cf_port80=") == "1"
-                            holdCpu = lease.update(SystemClock.elapsedRealtime(), network.available, active,
+                            if (observeRoute && observedNetwork == networkRevision && !recoveryPending) {
+                                _lastUpstreamRoute.value = UpstreamRouteObservation.fromStats(
+                                    extractStat(raw, "upstream_route="),
+                                    extractStat(raw, "upstream_at_ms="),
+                                )
+                            }
+                            holdCpu = lease.update(SystemClock.elapsedRealtime(), network.available && !recoveryPending, active,
                                 extractStat(raw, "up_bytes=").toLongOrNull() ?: 0L,
                                 extractStat(raw, "down_bytes=").toLongOrNull() ?: 0L)
                             if (holdCpu) acquireWakeLock() else releaseWakeLock()
                             val total = parseHumanBytes(extractStat(raw, "up=")) + parseHumanBytes(extractStat(raw, "down="))
-                            val prefix = getString(connectionStatusResource(_connectionState.value, _cloudflarePort80.value))
+                            val routeUsedPort80 = _lastUpstreamRoute.value?.route?.cloudflarePort80 == true
+                            val prefix = getString(connectionStatusResource(_connectionState.value, routeUsedPort80))
                             updateNotification(prefix + " - " + getString(R.string.notification_traffic, formatBytes(total), active))
                         }
                     }
@@ -279,25 +284,72 @@ class ProxyService : Service() {
 
     private fun onNetworkChanged(value: NetworkSnapshot) {
         val recover = hasNetworkSnapshot && value.needsRecoveryAfter(network)
+        if (value.route != network.route || value.available != network.available) networkRevision++
         hasNetworkSnapshot = true
         network = value
         if (!requested || stopInProgress) return
         if (!value.available) {
             networkJob?.cancel()
+            networkJob = null
+            recoveryPending = false
+            _lastUpstreamRoute.value = null
             releaseWakeLock()
         }
-        publishConnectionState()
         if (recover) {
             recoveryPending = true
-            _isVerifiedRunning.value = false
-            _connectionState.value = ConnectionState.RECONNECTING
-            updateNotification(getString(R.string.status_reconnecting), force = true)
+            _lastUpstreamRoute.value = null
+            releaseWakeLock()
             networkJob?.cancel()
+            val token = generation
+            val routeRevision = networkRevision
             networkJob = serviceScope.launch {
                 delay(1_200L)
-                if (requested && network.available) restartProxy()
+                fun stillCurrent() = requested && !stopInProgress && token == generation &&
+                    network.available && networkRevision == routeRevision
+                // A route change during engine startup still needs to refresh the resulting pools.
+                val canRefresh = lifecycleMutex.withLock { stillCurrent() && engineReady }
+                if (!canRefresh) return@launch
+                var result = refreshNetwork()
+                if (result == NETWORK_REFRESH_BUSY) {
+                    delay(150L)
+                    if (stillCurrent()) result = refreshNetwork()
+                }
+                if (!stillCurrent()) return@launch
+                networkJob = null
+                if (result != 0) {
+                    Log.w(TAG, "Network refresh did not complete ($result), restarting proxy")
+                    restartProxy()
+                } else {
+                    recoveryPending = false
+                    publishConnectionState()
+                    startStatsPolling(token)
+                }
             }
         }
+        publishConnectionState()
+    }
+
+    private suspend fun refreshNetwork(): Int = try {
+        val bindIp = lastBindIp
+        withContext(Dispatchers.IO) {
+            val address = InetAddress.getByName(bindIp)
+            if (!address.isLoopbackAddress && !address.isAnyLocalAddress) {
+                // Check that the explicitly bound address still belongs to this device.
+                DatagramSocket(null).use { it.bind(InetSocketAddress(address, 0)) }
+            }
+            NativeProxy.refreshProxyNetwork()
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: IOException) {
+        Log.w(TAG, "Proxy bind address unavailable on the new network")
+        -1
+    } catch (e: RuntimeException) {
+        Log.w(TAG, "Network refresh failed", e)
+        -1
+    } catch (e: LinkageError) {
+        Log.w(TAG, "Native network refresh unavailable", e)
+        -1
     }
 
     private fun publishConnectionState() {
@@ -310,7 +362,8 @@ class ProxyService : Service() {
         if (state != _connectionState.value) Log.i(TAG, "Connection state: $state")
         _connectionState.value = state
         _isVerifiedRunning.value = engineReady && network.available && state != ConnectionState.RECONNECTING
-        updateNotification(getString(connectionStatusResource(state, _cloudflarePort80.value)), force = true)
+        val routeUsedPort80 = _lastUpstreamRoute.value?.route?.cloudflarePort80 == true
+        updateNotification(getString(connectionStatusResource(state, routeUsedPort80)), force = true)
     }
 
     private fun updateNotification(content: String, force: Boolean = false) {
@@ -333,11 +386,14 @@ class ProxyService : Service() {
     private fun restartProxy() {
         if (!requested || stopInProgress) return
         if (restartJob?.isActive == true) { restartAgain = true; return }
+        networkJob?.cancel()
+        networkJob = null
         recoveryPending = false
         val token = ++generation
         engineReady = false
         _isVerifiedRunning.value = false
         _connectionState.value = ConnectionState.RECONNECTING
+        _lastUpstreamRoute.value = null
         updateNotification(getString(R.string.status_reconnecting), force = true)
         statsJob?.cancel()
         releaseWakeLock()
@@ -351,7 +407,7 @@ class ProxyService : Service() {
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     Log.e(TAG, "Proxy restart failed", e)
-                    stopProxy(error = true)
+                    stopProxy(ConnectionState.ERROR)
                 }
             }
             restartJob = null
@@ -388,7 +444,7 @@ class ProxyService : Service() {
         return "%.2fGB".format(bytes / (1024 * 1024 * 1024))
     }
 
-    private fun stopProxy(error: Boolean = false) {
+    private fun stopProxy(finalState: ConnectionState = ConnectionState.STOPPED) {
         if (stopInProgress) return
         requested = false
         generation++
@@ -398,7 +454,8 @@ class ProxyService : Service() {
         statsJob?.cancel()
         releaseWakeLock()
         _isVerifiedRunning.value = false
-        _connectionState.value = if (error) ConnectionState.ERROR else ConnectionState.STOPPED
+        _connectionState.value = finalState
+        _lastUpstreamRoute.value = null
         serviceScope.launch {
             lifecycleMutex.withLock {
                 try { withContext(Dispatchers.IO) { NativeProxy.stopProxy() } }
@@ -455,7 +512,7 @@ class ProxyService : Service() {
         _isRunning.value = isRunning
         if (!isRunning) {
             _isVerifiedRunning.value = false
-            _cloudflarePort80.value = false
+            _lastUpstreamRoute.value = null
         }
         ProxyTileSync.requestSync(this)
     }
@@ -554,5 +611,6 @@ fun connectionStatusResource(state: ConnectionState, cloudflarePort80: Boolean =
     ConnectionState.RECONNECTING -> R.string.status_reconnecting
     ConnectionState.READY -> if (cloudflarePort80) R.string.status_proxy_ready_cf_port80 else R.string.status_proxy_ready
     ConnectionState.UNVERIFIED -> R.string.status_network_unverified
+    ConnectionState.PORT_IN_USE -> R.string.status_port_in_use
     ConnectionState.ERROR -> R.string.status_service_error
 }

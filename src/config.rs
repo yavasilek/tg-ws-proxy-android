@@ -1,8 +1,8 @@
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
 // Constants & Configuration — портировано из proxy/utils.py + tg_ws_proxy.py
@@ -91,7 +91,7 @@ pub static PROXY_PROTOCOL: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 pub struct Cfproxy429State {
     pub until: Option<Instant>,
-    pub strikes: i32,
+    pub strikes: u32,
 }
 
 impl Default for Cfproxy429State {
@@ -323,6 +323,49 @@ pub fn is_reserved_start(s: &[u8]) -> bool {
 // Stats — proxy/stats.py
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+pub(crate) enum UpstreamRoute {
+    DirectWebSocket,
+    WorkerTls,
+    WorkerHttp,
+    CloudflareTls,
+    CloudflareHttp,
+    CloudflareH2,
+    TelegramTcp,
+}
+
+impl UpstreamRoute {
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::DirectWebSocket => "direct_ws",
+            Self::WorkerTls => "worker_tls",
+            Self::WorkerHttp => "worker_http",
+            Self::CloudflareTls => "cf_tls",
+            Self::CloudflareHttp => "cf_http",
+            Self::CloudflareH2 => "cf_h2",
+            Self::TelegramTcp => "telegram_tcp",
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn upstream_route_observation_is_replaced_and_cleared_with_run_stats() {
+    let stats = Stats::default();
+    assert!(stats.summary().ends_with("upstream_route=none upstream_at_ms=0"));
+
+    stats.record_upstream_route(UpstreamRoute::WorkerHttp);
+    let first = stats.summary();
+    assert!(first.contains("cf_port80=1 upstream_route=worker_http upstream_at_ms="));
+    assert!(first.split("upstream_at_ms=").last().unwrap().parse::<u64>().unwrap() > 0);
+
+    stats.record_upstream_route(UpstreamRoute::DirectWebSocket);
+    assert!(stats.summary().contains("cf_port80=0 upstream_route=direct_ws upstream_at_ms="));
+
+    stats.reset();
+    assert!(stats.summary().ends_with("upstream_route=none upstream_at_ms=0"));
+}
+
 #[derive(Default)]
 pub struct Stats {
     pub connections_total: AtomicI64,
@@ -334,7 +377,6 @@ pub struct Stats {
     pub h2_errors: AtomicI64,
     pub connections_tcp_fallback: AtomicI64,
     pub connections_cfproxy: AtomicI64,
-    pub cf_port80: AtomicBool,
     pub connections_fronting: AtomicI64,
     pub connections_bad: AtomicI64,
     pub connections_masked: AtomicI64,
@@ -347,11 +389,25 @@ pub struct Stats {
     pub pool_misses: AtomicI64,
     pub cf_pool_hits: AtomicI64,
     pub cf_pool_misses: AtomicI64,
+    last_upstream_route: Mutex<Option<(UpstreamRoute, u64)>>,
 }
 
 pub static STATS: Lazy<Stats> = Lazy::new(Stats::default);
 
 impl Stats {
+    pub(crate) fn clear_upstream_route(&self) {
+        *self.last_upstream_route.lock() = None;
+    }
+
+    pub(crate) fn record_upstream_route(&self, route: UpstreamRoute) {
+        let mut snapshot = self.last_upstream_route.lock();
+        let time_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or_default();
+        *snapshot = Some((route, time_ms));
+    }
+
     pub fn summary(&self) -> String {
         let ph = self.pool_hits.load(Ordering::Relaxed);
         let pm = self.pool_misses.load(Ordering::Relaxed);
@@ -369,8 +425,16 @@ impl Stats {
         } else {
             "n/a".to_string()
         };
+        let last_route = *self.last_upstream_route.lock();
+        let (route_key, route_at_ms) = last_route
+            .map(|(route, time)| (route.key(), time))
+            .unwrap_or(("none", 0));
+        let last_route_is_cloudflare_http = matches!(
+            last_route,
+            Some((UpstreamRoute::WorkerHttp | UpstreamRoute::CloudflareHttp, _))
+        );
         format!(
-            "total={} active={} ws={} h2={} h2_tcp={} h2_req={} h2_err={} tcp_fb={} cf={} front={} bad={} masked={} err={} pool={} cf_pool={} up={} down={} up_bytes={} down_bytes={} cf_port80={}",
+            "total={} active={} ws={} h2={} h2_tcp={} h2_req={} h2_err={} tcp_fb={} cf={} front={} bad={} masked={} err={} pool={} cf_pool={} up={} down={} up_bytes={} down_bytes={} cf_port80={} upstream_route={} upstream_at_ms={}",
             self.connections_total.load(Ordering::Relaxed),
             self.connections_active.load(Ordering::Relaxed),
             self.connections_ws.load(Ordering::Relaxed),
@@ -390,7 +454,9 @@ impl Stats {
             human_bytes(self.bytes_down.load(Ordering::Relaxed)),
             self.bytes_up.load(Ordering::Relaxed),
             self.bytes_down.load(Ordering::Relaxed),
-            u8::from(self.cf_port80.load(Ordering::Relaxed)),
+            u8::from(last_route_is_cloudflare_http),
+            route_key,
+            route_at_ms,
         )
     }
 
@@ -433,7 +499,6 @@ impl Stats {
         self.h2_errors.store(0, Ordering::Relaxed);
         self.connections_tcp_fallback.store(0, Ordering::Relaxed);
         self.connections_cfproxy.store(0, Ordering::Relaxed);
-        self.cf_port80.store(false, Ordering::Relaxed);
         self.connections_fronting.store(0, Ordering::Relaxed);
         self.connections_bad.store(0, Ordering::Relaxed);
         self.connections_masked.store(0, Ordering::Relaxed);
@@ -446,6 +511,7 @@ impl Stats {
         self.pool_misses.store(0, Ordering::Relaxed);
         self.cf_pool_hits.store(0, Ordering::Relaxed);
         self.cf_pool_misses.store(0, Ordering::Relaxed);
+        self.clear_upstream_route();
     }
 }
 

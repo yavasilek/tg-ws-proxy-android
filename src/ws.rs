@@ -126,6 +126,7 @@ impl WsHandshakeError {
 pub enum WsError {
     Io(std::io::Error),
     Handshake(WsHandshakeError),
+    PeerClosed(Option<u16>),
     Timeout,
     Canceled,
     Other(String),
@@ -148,6 +149,8 @@ impl WsError {
             WsError::Canceled => "canceled".to_string(),
             WsError::Timeout => "timeout".to_string(),
             WsError::Handshake(h) => format!("http {}", h.status_code),
+            WsError::PeerClosed(Some(code)) => format!("ws_close code={code}"),
+            WsError::PeerClosed(None) => "ws_close".to_string(),
             WsError::Io(e) => {
                 if self.is_timeout() {
                     "timeout".to_string()
@@ -333,22 +336,7 @@ impl RawWebSocket {
             match opcode {
                 OP_CLOSE => {
                     self.closed.store(true, Ordering::Relaxed);
-                    let (code, reason) = parse_close(&payload);
-                    ldebug!(
-                        "WS OP_CLOSE from upstream: code={:?} reason={:?}",
-                        code,
-                        reason
-                    );
-                    let mut close_payload = payload;
-                    if close_payload.len() > 2 {
-                        close_payload.truncate(2);
-                    }
-                    let reply = build_frame(OP_CLOSE, &close_payload, true);
-                    let _ = self.write_frame(&reply, WS_CONTROL_TIMEOUT).await;
-                    return Err(WsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "EOF",
-                    )));
+                    return Err(self.acknowledge_peer_close(payload).await);
                 }
                 OP_PING => {
                     let pong = build_frame(OP_PONG, &payload, true);
@@ -421,16 +409,7 @@ impl RawWebSocket {
             match opcode {
                 OP_CLOSE => {
                     self.closed.store(true, Ordering::Relaxed);
-                    let mut close_payload = payload;
-                    if close_payload.len() > 2 {
-                        close_payload.truncate(2);
-                    }
-                    let reply = build_frame(OP_CLOSE, &close_payload, true);
-                    let _ = self.write_frame(&reply, WS_CONTROL_TIMEOUT).await;
-                    return Err(WsError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "EOF",
-                    )));
+                    return Err(self.acknowledge_peer_close(payload).await);
                 }
                 OP_PING => {
                     let pong = build_frame(OP_PONG, &payload, true);
@@ -462,6 +441,15 @@ impl RawWebSocket {
     async fn read_frame(&self) -> Result<(u8, Vec<u8>, bool), WsError> {
         let mut reader = self.reader.lock().await;
         read_frame_match(&mut reader).await
+    }
+
+    async fn acknowledge_peer_close(&self, mut payload: Vec<u8>) -> WsError {
+        let code = payload.get(..2).map(BigEndian::read_u16);
+        // Keep the status only; the remaining text is supplied by the peer.
+        payload.truncate(2);
+        let reply = build_frame(OP_CLOSE, &payload, true);
+        let _ = self.write_frame(&reply, WS_CONTROL_TIMEOUT).await;
+        WsError::PeerClosed(code)
     }
 }
 
@@ -525,34 +513,6 @@ where
         xor_mask_in_place(&mut payload, &mask_key);
     }
     Ok((opcode, payload, fin))
-}
-
-fn parse_close(payload: &[u8]) -> (Option<u16>, String) {
-    if payload.len() < 2 {
-        return (None, String::new());
-    }
-    let code = BigEndian::read_u16(&payload[..2]);
-    let text = String::from_utf8_lossy(&payload[2..]).to_string();
-    let name = match code {
-        1000 => "normal",
-        1001 => "going_away",
-        1002 => "protocol_error",
-        1003 => "unsupported_data",
-        1006 => "abnormal",
-        1007 => "bad_data",
-        1008 => "policy_violation",
-        1009 => "too_big",
-        1010 => "missing_extension",
-        1011 => "internal_error",
-        _ => "",
-    };
-    if name.is_empty() {
-        (Some(code), text)
-    } else if text.is_empty() {
-        (Some(code), name.to_string())
-    } else {
-        (Some(code), format!("{} ({})", text, name))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1040,6 +1000,75 @@ mod tls_regression_tests {
     }
 
     #[tokio::test]
+    async fn completed_websocket_rejections_are_not_timeouts() {
+        for (status, reason) in [(403, "Forbidden"), (429, "Too Many Requests"), (503, "Unavailable")] {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let (read, mut write) = tokio::io::split(client);
+            let mut reader = BufReader::new(read);
+            let response = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n");
+            peer.write_all(response.as_bytes()).await.unwrap();
+
+            let failure = upgrade_websocket(
+                &mut reader,
+                &mut write,
+                "relay.example",
+                "/apiws",
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(failure.handshake_status(), Some(status));
+            assert!(!failure.is_timeout());
+        }
+    }
+
+    #[tokio::test]
+    async fn tls_handshake_rejection_is_not_a_timeout() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        // A normal fatal handshake_failure alert from a peer rejecting the negotiation.
+        peer.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+        let connector = TlsConnector::from(TLS_CONFIG.clone());
+        let failure = tokio::time::timeout(
+            Duration::from_secs(1),
+            connector.connect(server_name("relay.example"), client),
+        )
+        .await
+        .expect("TLS rejection should arrive before the deadline")
+        .unwrap_err();
+
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!WsError::from(failure).is_timeout());
+    }
+
+    #[tokio::test]
+    async fn fragmented_binary_message_preserves_control_frames_and_message_boundaries() {
+        let (ws, mut peer) = test_socket().await;
+        let mut opening = build_frame(OP_BINARY, b"first-", false);
+        opening[0] &= 0x7f;
+        let mut frames = opening;
+        frames.extend(build_frame(OP_PING, b"ping", false));
+        frames.extend(build_frame(OP_PONG, b"unsolicited", false));
+        frames.extend(build_frame(OP_CONT, b"second", false));
+        frames.extend(build_frame(OP_BINARY, b"next", false));
+        peer.write_all(&frames).await.unwrap();
+
+        let (joined, next, pong) = tokio::time::timeout(Duration::from_secs(1), async {
+            let joined = ws.recv().await.unwrap();
+            let next = ws.recv().await.unwrap();
+            let mut reader = BufReader::new(peer);
+            let pong = read_frame_generic(&mut reader).await.unwrap();
+            (joined, next, pong)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(joined, b"first-second");
+        assert_eq!(next, b"next");
+        assert_eq!(pong, (OP_PONG, b"ping".to_vec(), true));
+    }
+
+    #[tokio::test]
     async fn close_releases_the_socket_even_when_a_writer_holds_the_lock() {
         let (ws, mut peer) = test_socket().await;
         let _held = ws.writer.lock().await;
@@ -1051,8 +1080,11 @@ mod tls_regression_tests {
     #[tokio::test]
     async fn peer_close_and_repeated_close_release_transport_without_extra_frames() {
         let (ws, mut peer) = test_socket().await;
-        peer.write_all(&build_frame(OP_CLOSE, &[3, 232], false)).await.unwrap();
-        assert!(ws.recv().await.is_err());
+        let payload = [b"\x03\xe8".as_slice(), b"private peer message"].concat();
+        peer.write_all(&build_frame(OP_CLOSE, &payload, false)).await.unwrap();
+        let closed = ws.recv().await.unwrap_err();
+        assert!(matches!(closed, WsError::PeerClosed(Some(1000))));
+        assert_eq!(closed.compact(), "ws_close code=1000");
         ws.close().await;
         ws.close().await;
         let mut response = Vec::new();
@@ -1062,23 +1094,24 @@ mod tls_regression_tests {
     }
 
     #[tokio::test]
-    async fn cancelled_close_guard_shuts_down_the_socket() {
+    async fn cancelled_close_releases_socket_while_waiting_for_the_writer() {
         let (ws, mut peer) = test_socket().await;
-        let ws = Arc::new(ws);
-        let started = Arc::new(tokio::sync::Notify::new());
-        let task = tokio::spawn({
-            let ws = ws.clone(); let started = started.clone();
-            async move {
-                let _closing = ClosingTransport(&ws.transport);
-                started.notify_one();
-                std::future::pending::<()>().await;
-            }
-        });
-        started.notified().await;
-        task.abort();
-        let _ = task.await;
+        let _held = ws.writer.lock().await;
+        let mut closing = Box::pin(ws.close());
+        tokio::select! {
+            biased;
+            _ = &mut closing => panic!("close completed while the writer was still locked"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(ws.is_closed());
+        drop(closing);
+
         let mut byte = [0];
-        assert_eq!(tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte)).await.unwrap().unwrap(), 0);
+        let bytes = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, 0);
     }
 
     #[tokio::test]

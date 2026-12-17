@@ -29,7 +29,9 @@ class DiagnosticLogTest {
             NativeProxy.setPoolSize(0)
             NativeProxy.setCfProxyConfig(false, false, "")
             assertEquals(0, NativeProxy.startProxy("127.0.0.1", port, "", "0123456789abcdef0123456789abcdef", 1))
-            assertTrue("Rust startup events missing", LogManager.logs.value.any { it.message.startsWith("Rust:") })
+            assertTrue("Rust listener event missing", LogManager.logs.value.any {
+                it.message.contains("Открыт локальный порт $port")
+            })
         } finally { NativeProxy.stopProxy() }
     }
 

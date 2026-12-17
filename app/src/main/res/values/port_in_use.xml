@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="status_port_in_use">Port already in use</string>
+    <string name="port_in_use_change">Change port</string>
+    <string name="port_in_use_reapply">After changing the port, apply the proxy again in Telegram.</string>
+</resources>

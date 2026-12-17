@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="autostart_help_background">После перезагрузки разблокируйте телефон. Если прокси не запустился, проверьте, разрешена ли приложению работа в фоне.</string>
+    <string name="autostart_help_xiaomi">Если на телефоне есть настройка «Автозапуск в фоне», включите её для этого приложения.</string>
+    <string name="autostart_help_huawei">Если доступен раздел «Запуск приложений», разрешите приложению автозапуск и работу в фоне.</string>
+    <string name="autostart_help_oem">Найдите в настройках телефона «Автозапуск» и включите его для приложения, если такой пункт есть.</string>
+    <string name="autostart_help_samsung">В настройках батареи проверьте, что приложение отсутствует в списках спящих и глубоко спящих приложений.</string>
+    <string name="autostart_help_open_app_settings">Открыть настройки приложения</string>
+    <string name="autostart_help_settings_unavailable">Не удалось открыть настройки Android.</string>
+</resources>

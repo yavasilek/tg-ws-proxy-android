@@ -47,14 +47,16 @@ object SupportReport {
             "workersConfigured=${options.workers.isNotBlank()}, fakeTlsConfigured=${options.fakeTls.isNotBlank()}, " +
             "valid=${options.isValid()}"
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val reportTime = System.currentTimeMillis()
         render(
-            "TG WS Proxy support report v1\nReport ID: ${UUID.randomUUID()}\nCreated UTC: ${utc(System.currentTimeMillis())}\n" +
+            "TG WS Proxy support report v1\nReport ID: ${UUID.randomUUID()}\nCreated UTC: ${utc(reportTime)}\n" +
                 "App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}), ${BuildConfig.BUILD_TYPE}\n" +
                 "Engine: Rust / Flowseal ${BuildConfig.UPSTREAM_VERSION}\n" +
                 "Android: ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT}\n" +
                 "Device: ${Build.MANUFACTURER} ${Build.MODEL}\nABI: ${Build.SUPPORTED_ABIS.joinToString()}\n" +
                 "State: ${ProxyService.connectionState.value}\nNetwork: ${network(context)}\n" +
                 "Power saver: ${power.isPowerSaveMode}, screenOn=${power.isInteractive}\n" +
+                "${ProcessExitDiagnostics.reportLine(context, reportTime)}\n" +
                 "$settings\nStats: ${stats ?: "unavailable"}",
                 // No SSID, network handle, serial, Android ID, fingerprint or custom domain values.
             note.take(2000), LogManager.logs.value

@@ -34,16 +34,27 @@ static TCP_BACKOFF: once_cell::sync::Lazy<parking_lot::Mutex<HashMap<(String, u1
 struct TcpAttempt {
     key: (String, u16),
 }
+
+#[derive(Debug, PartialEq, Eq)]
+enum TcpSetupError {
+    Unavailable,
+    AlreadyConnecting,
+    ClientGone,
+}
+
 impl TcpAttempt {
-    fn begin(dst: &str, port: u16) -> Option<Self> {
+    fn begin(dst: &str, port: u16) -> Result<Self, TcpSetupError> {
         let key = (dst.to_string(), port);
         let mut states = TCP_BACKOFF.lock();
         let state = states.entry(key.clone()).or_default();
-        if state.connecting || now_monotonic() < state.retry_after {
-            return None;
+        if state.connecting {
+            return Err(TcpSetupError::AlreadyConnecting);
+        }
+        if now_monotonic() < state.retry_after {
+            return Err(TcpSetupError::Unavailable);
         }
         state.connecting = true;
-        Some(Self { key })
+        Ok(Self { key })
     }
     fn failed(&self) {
         let mut states = TCP_BACKOFF.lock();
@@ -571,7 +582,7 @@ pub struct CfWorkerPool {
     refilling: Mutex<HashMap<i32, tokio::task::JoinHandle<()>>>,
     rotating: Mutex<HashMap<i32, tokio::task::JoinHandle<()>>>,
     refill_failures: Mutex<HashMap<i32, CfRefillBackoff>>,
-    exhausted_until: Mutex<HashMap<String, f64>>,
+    exhausted_until: Arc<Mutex<HashMap<String, f64>>>,
     prefer_tls: AtomicBool,
     cancel_token: CancellationToken,
     timing: CfWorkerTiming,
@@ -602,12 +613,19 @@ impl CfRefillBackoff {
 
 impl CfWorkerPool {
     pub fn new(cancel_token: CancellationToken) -> CfWorkerPool {
+        Self::with_cooldowns(cancel_token, Arc::default())
+    }
+
+    fn with_cooldowns(
+        cancel_token: CancellationToken,
+        exhausted_until: Arc<Mutex<HashMap<String, f64>>>,
+    ) -> Self {
         CfWorkerPool {
             idle: Mutex::new(HashMap::new()),
             refilling: Mutex::new(HashMap::new()),
             rotating: Mutex::new(HashMap::new()),
             refill_failures: Mutex::new(HashMap::new()),
-            exhausted_until: Mutex::new(HashMap::new()),
+            exhausted_until,
             prefer_tls: AtomicBool::new(true),
             cancel_token,
             timing: CfWorkerTiming {
@@ -887,6 +905,13 @@ impl CfWorkerPool {
     }
 
     pub async fn reset(&self) {
+        self.close_connections(true).await;
+        self.refill_failures.lock().await.clear();
+        self.exhausted_until.lock().await.clear();
+        self.prefer_tls.store(true, Ordering::Relaxed);
+    }
+
+    async fn close_connections(&self, graceful: bool) {
         let rotations: Vec<_> = self.rotating.lock().await.drain().map(|(_, task)| task).collect();
         for task in &rotations { task.abort(); }
         for task in rotations { let _ = task.await; }
@@ -894,10 +919,9 @@ impl CfWorkerPool {
         for task in &refills { task.abort(); }
         for task in refills { let _ = task.await; }
         let entries: Vec<_> = self.idle.lock().await.drain().flat_map(|(_, bucket)| bucket).collect();
-        for entry in entries { entry.ws.close().await; }
-        self.refill_failures.lock().await.clear();
-        self.exhausted_until.lock().await.clear();
-        self.prefer_tls.store(true, Ordering::Relaxed);
+        if graceful {
+            for entry in entries { entry.ws.close().await; }
+        }
     }
 }
 
@@ -922,10 +946,17 @@ pub struct ProxyPools {
 
 impl ProxyPools {
     pub fn new(cancel_token: CancellationToken) -> Self {
+        Self::with_worker_cooldowns(cancel_token, Arc::default())
+    }
+
+    fn with_worker_cooldowns(
+        cancel_token: CancellationToken,
+        worker_cooldowns: Arc<Mutex<HashMap<String, f64>>>,
+    ) -> Self {
         ProxyPools {
             h2: crate::h2media::H2Pool::new(cancel_token.child_token()),
             ws: Arc::new(WsPool::new(cancel_token.clone())),
-            cf_worker: Arc::new(CfWorkerPool::new(cancel_token)),
+            cf_worker: Arc::new(CfWorkerPool::with_cooldowns(cancel_token, worker_cooldowns)),
             cf_port80: Arc::new(CfPort80Fallback::new(CF_PORT80_FALLBACK.load(Ordering::Relaxed))),
         }
     }
@@ -933,6 +964,15 @@ impl ProxyPools {
     pub async fn warmup(&self, dc_opt_map: &HashMap<i32, String>) {
         self.ws.warmup(dc_opt_map).await;
         self.cf_worker.warmup(dc_opt_map).await;
+    }
+
+    pub(crate) fn cf_probe_uses_tls(&self) -> bool {
+        self.cf_port80.use_tls()
+    }
+
+    pub(crate) fn worker_probe_uses_tls(&self) -> bool {
+        !DISABLE_SECURE.load(Ordering::Relaxed)
+            && self.cf_worker.prefer_tls.load(Ordering::Relaxed)
     }
 
     pub async fn close_all(&self) {
@@ -945,6 +985,50 @@ impl ProxyPools {
         self.ws.reset().await;
         self.cf_worker.reset().await;
     }
+
+    pub(crate) async fn close_for_network_change(&self) {
+        self.h2.close().await;
+        self.ws.close_all().await;
+        self.cf_worker.close_connections(false).await;
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProxyNetwork {
+    pub(crate) pools: Arc<ProxyPools>,
+    pub(crate) cancel: CancellationToken,
+}
+
+impl ProxyNetwork {
+    pub(crate) fn new(root: &CancellationToken) -> Self {
+        let cancel = root.child_token();
+        Self { pools: Arc::new(ProxyPools::new(cancel.clone())), cancel }
+    }
+
+    fn next(&self, root: &CancellationToken) -> Self {
+        let cancel = root.child_token();
+        let worker_cooldowns = self.pools.cf_worker.exhausted_until.clone();
+        let pools = Arc::new(ProxyPools::with_worker_cooldowns(cancel.clone(), worker_cooldowns));
+        Self { pools, cancel }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn network_refresh_keeps_existing_worker_cooldowns() {
+    let root = CancellationToken::new();
+    let before = ProxyNetwork::new(&root);
+    let worker = "quota.example".to_owned();
+    before.pools.cf_worker.exhausted_until.lock().await.insert(worker.clone(), now_monotonic() + 120.0);
+
+    before.cancel.cancel();
+    before.pools.close_for_network_change().await;
+    let after = before.next(&root);
+    assert!(!Arc::ptr_eq(&before.pools, &after.pools));
+    assert!(!after.cancel.is_cancelled());
+    assert!(after.pools.cf_worker.available_domains(&[worker]).await.is_empty());
+    root.cancel();
+    assert!(after.cancel.is_cancelled());
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,11 +1181,14 @@ pub async fn bridge_ws<R, W>(
                     *close_reason_down_c.lock().await = "upstream: timeout".to_string();
                     break;
                 }
-                Err(_) => {
-                    let cur = close_reason_down_c.lock().await.clone();
-                    if cur.is_empty() {
-                        *close_reason_down_c.lock().await = "upstream: ws_close".to_string();
-                    }
+                Err(error) => {
+                    let reason = match error {
+                        WsError::PeerClosed(_) => error.compact(),
+                        WsError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => "eof".to_string(),
+                        WsError::Io(error) => error.kind().to_string(),
+                        _ => "ws_error".to_string(),
+                    };
+                    *close_reason_down_c.lock().await = format!("upstream: {reason}");
                     break;
                 }
             };
@@ -1310,63 +1397,44 @@ where
     }
 }
 
-pub async fn tcp_fallback<R, W>(
-    mut conn_read: BufReader<R>,
-    conn_write: W,
+async fn connect_tcp_fallback<R>(
+    conn_read: &mut BufReader<R>,
     dst: &str,
     port: u16,
     init: &[u8],
-    label: String,
-    ctx_streams: (TrackedStream, TrackedStream, TrackedStream, TrackedStream),
-    cancel_token: CancellationToken,
-) -> bool
+    label: &str,
+) -> Result<TcpStream, TcpSetupError>
 where
-    R: AsyncReadExt + Unpin + Send + 'static,
-    W: AsyncWriteExt + Unpin + Send + 'static,
+    R: AsyncReadExt + Unpin,
 {
-    let attempt = match TcpAttempt::begin(dst, port) {
-        Some(attempt) => attempt,
-        None => return false,
-    };
+    let attempt = TcpAttempt::begin(dst, port)?;
     let setup = tokio::time::timeout(Duration::from_secs(10), async {
         let mut remote = TcpStream::connect((dst, port)).await?;
         let _ = remote.set_nodelay(true);
         remote.write_all(init).await?;
         Ok::<_, std::io::Error>(remote)
     });
-    let remote = match during_client_setup(&mut conn_read, setup).await {
+    let remote = match during_client_setup(conn_read, setup).await {
         Some(Ok(Ok(remote))) => remote,
         Some(Ok(Err(error))) => {
             attempt.failed();
             lwarn!("[{}] TCP fallback to {}:{} failed: {}", label, dst, port, error.kind());
-            return false;
+            return Err(TcpSetupError::Unavailable);
         }
         Some(Err(_)) => {
             attempt.failed();
             lwarn!("[{}] TCP fallback to {}:{} failed: timeout", label, dst, port);
-            return false;
+            return Err(TcpSetupError::Unavailable);
         }
-        None => return false,
+        None => return Err(TcpSetupError::ClientGone),
     };
 
     STATS
         .connections_tcp_fallback
         .fetch_add(1, Ordering::Relaxed);
+    STATS.record_upstream_route(UpstreamRoute::TelegramTcp);
     attempt.success();
-    drop(attempt);
-    let (clt_dec, clt_enc, tg_enc, tg_dec) = ctx_streams;
-    bridge_tcp(
-        conn_read,
-        conn_write,
-        remote,
-        clt_dec,
-        clt_enc,
-        tg_enc,
-        tg_dec,
-        cancel_token,
-    )
-    .await;
-    true
+    Ok(remote)
 }
 
 // ---------------------------------------------------------------------------
@@ -1379,6 +1447,7 @@ async fn try_cfproxy_base_domain(
     base_domain: &str,
     ws_path: &str,
     fallback: &CfPort80Fallback,
+    early_retry: bool,
 ) -> Option<(RawWebSocket, String)> {
     let base_domain = normalize_cf_domain(base_domain);
     if base_domain.is_empty() {
@@ -1393,7 +1462,7 @@ async fn try_cfproxy_base_domain(
         );
         return None;
     }
-    let _permit = acquire_cfproxy_attempt_slot().await?;
+    let _permit = if early_retry { None } else { Some(acquire_cfproxy_attempt_slot().await?) };
     if cfproxy_429_cooldown_remaining(&base_domain) > Duration::ZERO {
         return None;
     }
@@ -1401,8 +1470,11 @@ async fn try_cfproxy_base_domain(
     let domain = format!("kws{}.{}", dc, base_domain);
     ldebug!(" CF try {}", domain);
 
-    let CfDial { result, via_doh, .. } =
-        cf_connect_domain(&base_domain, &domain, ws_path, fallback).await?;
+    let CfDial { result, via_doh, .. } = if early_retry {
+        cf_connect_domain_early(&base_domain, &domain, ws_path, fallback).await?
+    } else {
+        cf_connect_domain(&base_domain, &domain, ws_path, fallback).await?
+    };
     let via = if via_doh { "DNS fallback" } else { "hostname" };
     match result {
         Ok(ws) => {
@@ -1431,6 +1503,7 @@ async fn cfproxy_acquire_ws(
     ws_path: &str,
     fallback: &Arc<CfPort80Fallback>,
     cancel_token: &CancellationToken,
+    early_retry: bool,
 ) -> Option<(RawWebSocket, String)> {
     let (enabled, domains) = {
         let cfg = CFPROXY.read();
@@ -1440,7 +1513,16 @@ async fn cfproxy_acquire_ws(
         return None;
     }
 
-    let ordered = crate::balancer::BALANCER.read().get_domains_for_dc(dc);
+    let ordered = if is_media && !early_retry {
+        let secure = fallback.use_tls();
+        crate::balancer::BALANCER.write().media_domains(dc, |base| {
+            let base = normalize_cf_domain(base);
+            !base.is_empty() && !fallback.is_cooling(&base, secure)
+                && cfproxy_429_cooldown_remaining(&base).is_zero()
+        })
+    } else {
+        crate::balancer::BALANCER.read().get_domains_for_dc(dc)
+    };
     if ordered.is_empty() {
         return None;
     }
@@ -1453,8 +1535,16 @@ async fn cfproxy_acquire_ws(
         ordered.len()
     );
 
-    let mut selected = try_cfproxy_base_domain(dc, &ordered[0], ws_path, fallback).await;
-    if selected.is_none() && ordered.len() > 1 {
+    let mut selected = if early_retry {
+        let base = ordered.iter().map(|domain| normalize_cf_domain(domain)).find(|base| {
+            !base.is_empty() && fallback.can_retry_early(base)
+                && cfproxy_429_cooldown_remaining(base).is_zero()
+        })?;
+        try_cfproxy_base_domain(dc, &base, ws_path, fallback, true).await
+    } else {
+        try_cfproxy_base_domain(dc, &ordered[0], ws_path, fallback, false).await
+    };
+    if !early_retry && selected.is_none() && ordered.len() > 1 {
         let sem = Arc::new(tokio::sync::Semaphore::new(CFPROXY_FALLBACK_PARALLEL));
         let mut attempts = tokio::task::JoinSet::new();
         for bd in ordered.into_iter().skip(1) {
@@ -1467,7 +1557,7 @@ async fn cfproxy_acquire_ws(
                     _ = cancel.cancelled() => None,
                     r = async {
                         let _p = sem.acquire().await.ok()?;
-                        try_cfproxy_base_domain(dc, &bd, &ws_path, &fallback).await
+                        try_cfproxy_base_domain(dc, &bd, &ws_path, &fallback, false).await
                     } => r,
                 }
             });
@@ -1482,7 +1572,7 @@ async fn cfproxy_acquire_ws(
 
     match selected {
         Some((ws, chosen_domain)) => {
-            if crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen_domain) {
+            if !is_media && crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen_domain) {
                 linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
             }
             Some((ws, chosen_domain))
@@ -1558,7 +1648,11 @@ where
             let Some(init) = during_client_setup(&mut conn_read, ws.send_init(relay_init)).await else { return false };
             if init.is_ok() {
                 STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-                STATS.cf_port80.store(!ws.secure, Ordering::Relaxed);
+                STATS.record_upstream_route(if ws.secure {
+                    UpstreamRoute::WorkerTls
+                } else {
+                    UpstreamRoute::WorkerHttp
+                });
                 bridge_ws(
                     conn_read,
                     conn_write,
@@ -1590,7 +1684,7 @@ where
         if let Some(lane) = lane {
             STATS.connections_h2.fetch_add(1, Ordering::Relaxed);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-            STATS.cf_port80.store(false, Ordering::Relaxed);
+            STATS.record_upstream_route(UpstreamRoute::CloudflareH2);
             crate::h2media::bridge(
                 conn_read,
                 conn_write,
@@ -1606,25 +1700,59 @@ where
         }
     }
 
-    // Шаг 2: cf-ws (без halves).
-    if use_cf {
-        let dial = cfproxy_acquire_ws(dc, is_media, ws_path, &pools.cf_port80, &cancel_token);
-        let Some(connected) = during_client_setup(&mut conn_read, dial).await else { return false };
-        if let Some((ws, _chosen_domain)) = connected {
-            let Some(init) = during_client_setup(&mut conn_read, ws.send_init(relay_init)).await else { return false };
-            if init.is_ok() {
-                STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-                STATS.cf_port80.store(!ws.secure, Ordering::Relaxed);
-                pools.cf_port80.remember_transport(ws.secure);
-                linfo!(" DC{}{} подключен через CF", dc, m_tag);
-                bridge_ws(
+    // Exhaust normal Cloudflare routes and try TCP before spending an early retry.
+    let mut early_retry = false;
+    while !cancel_token.is_cancelled() {
+        if use_cf {
+            let dial = cfproxy_acquire_ws(dc, is_media, ws_path, &pools.cf_port80, &cancel_token, early_retry);
+            let Some(connected) = during_client_setup(&mut conn_read, dial).await else { return false };
+            if let Some((ws, _chosen_domain)) = connected {
+                let Some(init) = during_client_setup(&mut conn_read, ws.send_init(relay_init)).await else { return false };
+                if init.is_ok() {
+                    STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
+                    STATS.record_upstream_route(if ws.secure {
+                        UpstreamRoute::CloudflareTls
+                    } else {
+                        UpstreamRoute::CloudflareHttp
+                    });
+                    pools.cf_port80.remember_transport(ws.secure);
+                    linfo!(" DC{}{} подключен через CF", dc, m_tag);
+                    bridge_ws(
+                        conn_read,
+                        conn_write,
+                        ws,
+                        label,
+                        dc,
+                        is_media,
+                        splitter,
+                        clt_dec.clone_state(),
+                        clt_enc.clone_state(),
+                        tg_enc.clone_state(),
+                        tg_dec.clone_state(),
+                        cancel_token,
+                    )
+                    .await;
+                    return true;
+                }
+            }
+        }
+        if early_retry || fallback_dst.is_empty() {
+            break;
+        }
+        linfo!(
+            "[{}] DC{}{} -> TCP fallback to {}:{}",
+            label,
+            dc,
+            m_tag,
+            fallback_dst,
+            443
+        );
+        match connect_tcp_fallback(&mut conn_read, &fallback_dst, 443, relay_init, &label).await {
+            Ok(remote) => {
+                bridge_tcp(
                     conn_read,
                     conn_write,
-                    ws,
-                    label,
-                    dc,
-                    is_media,
-                    splitter,
+                    remote,
                     clt_dec.clone_state(),
                     clt_enc.clone_state(),
                     tg_enc.clone_state(),
@@ -1634,36 +1762,9 @@ where
                 .await;
                 return true;
             }
+            Err(TcpSetupError::Unavailable) if use_cf => early_retry = true,
+            Err(_) => break,
         }
-        // CF не дал ws — halves НЕ тронуты, идём в TCP fallback ниже.
-    }
-
-    // Шаг 3: tcp.
-    if !fallback_dst.is_empty() {
-        linfo!(
-            "[{}] DC{}{} -> TCP fallback to {}:{}",
-            label,
-            dc,
-            m_tag,
-            fallback_dst,
-            443
-        );
-        return tcp_fallback(
-            conn_read,
-            conn_write,
-            &fallback_dst,
-            443,
-            relay_init,
-            label,
-            (
-                clt_dec.clone_state(),
-                clt_enc.clone_state(),
-                tg_enc.clone_state(),
-                tg_dec.clone_state(),
-            ),
-            cancel_token,
-        )
-        .await;
     }
 
     false
@@ -1977,6 +2078,7 @@ async fn serve_core<R, W>(
         let Some(init) = during_client_setup(&mut conn_read, direct.send_init(&relay_init)).await else { return };
         if init.is_ok() {
             STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
+            STATS.record_upstream_route(UpstreamRoute::DirectWebSocket);
             let splitter = MsgSplitter::new(&relay_init, proto_int);
             bridge_ws(
                 conn_read,
@@ -2065,13 +2167,13 @@ pub async fn connect_direct_ws(
 // Server
 // ---------------------------------------------------------------------------
 
-pub async fn run_proxy(
-    pools: Arc<ProxyPools>,
-    host: String,
-    port: u16,
+pub(crate) async fn run_proxy(
+    current_network: Arc<parking_lot::Mutex<ProxyNetwork>>,
     dc_opt_map: HashMap<i32, String>,
     cancel_root: CancellationToken,
     listener: TcpListener,
+    accepting: Arc<AtomicBool>,
+    mut refresh: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
     if cancel_root.is_cancelled() {
         return Ok(());
@@ -2089,17 +2191,16 @@ pub async fn run_proxy(
     let masking_domain = FAKE_TLS_DOMAIN.read().clone();
     tokio::select! { _=cancel_root.cancelled()=>return Ok(()), _=faketls::profile_masking_site(&masking_domain)=>{} }
 
-    {
-        let p = pools.clone();
+    let mut network = current_network.lock().clone();
+    let warmup_pools = |pools: Arc<ProxyPools>| {
         let map = dc_opt_map.clone();
-        background.spawn(async move {
-            p.warmup(&map).await;
-        });
-    }
+        async move { pools.warmup(&map).await }
+    };
+    let mut warmup = JoinSet::new();
+    warmup.spawn(warmup_pools(network.pools.clone()));
 
     linfo!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     linfo!("  TG WS Proxy запущен");
-    linfo!("  Адрес: {}:{}", host, port);
     linfo!("  Target DC IPs:");
     let mut dcs: Vec<i32> = dc_opt_map.keys().copied().collect();
     dcs.sort();
@@ -2139,36 +2240,69 @@ pub async fn run_proxy(
     });
 
     let mut clients = JoinSet::new();
+    accepting.store(true, Ordering::Release);
     loop {
         tokio::select! {
             biased;
             _ = cancel_root.cancelled() => {
                 break;
             }
+            Some(complete) = refresh.recv() => {
+                if complete.is_closed() {
+                    continue;
+                }
+                accepting.store(false, Ordering::Release);
+                network.cancel.cancel();
+                clients.shutdown().await;
+                warmup.shutdown().await;
+                network.pools.close_for_network_change().await;
+                if cancel_root.is_cancelled() {
+                    break;
+                }
+
+                crate::cfproxy::clear_doh_cache();
+                TCP_BACKOFF.lock().clear();
+                WS_BLACKLIST.write().clear();
+                DC_FAIL_UNTIL.write().clear();
+                IP_FAIL_UNTIL.write().clear();
+                set_ws_pool_fronting_first(false);
+                STATS.clear_upstream_route();
+
+                network = network.next(&cancel_root);
+                *current_network.lock() = network.clone();
+                warmup.spawn(warmup_pools(network.pools.clone()));
+                accepting.store(true, Ordering::Release);
+                linfo!("Refreshed proxy connections after Android network change");
+                let _ = complete.send(());
+            }
             _=clients.join_next(),if !clients.is_empty()=>{},
             accept = listener.accept() => {
                 match accept {
                     Ok((conn, _)) => {
-                        let p = pools.clone();
-                        let cancel = cancel_root.child_token();
+                        let p = network.pools.clone();
+                        let cancel = network.cancel.child_token();
                         clients.spawn(async move {
                             tokio::select! { biased; _=cancel.cancelled()=>{}, _=handle_client(p,conn,cancel.clone())=>{} }
                         });
                     }
                     Err(error) => {
+                        accepting.store(false, Ordering::Release);
                         lwarn!("Listener accept failed: {}",error);
                         tokio::select!{_=cancel_root.cancelled()=>break,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+                        accepting.store(true, Ordering::Release);
                     }
                 }
             }
         }
     }
 
+    accepting.store(false, Ordering::Release);
     drop(listener);
     cancel_root.cancel();
     while clients.join_next().await.is_some() {}
+    warmup.shutdown().await;
     background.shutdown().await;
-    pools.close_all().await;
+    network.pools.close_all().await;
     Ok(())
 }
 
@@ -2327,10 +2461,10 @@ mod fallback_regression_tests {
     fn tcp_attempt_is_unique_and_failure_backs_off() {
         let dst = "192.0.2.123";
         let attempt = TcpAttempt::begin(dst, 443).unwrap();
-        assert!(TcpAttempt::begin(dst, 443).is_none());
+        assert!(matches!(TcpAttempt::begin(dst, 443), Err(TcpSetupError::AlreadyConnecting)));
         attempt.failed();
         drop(attempt);
-        assert!(TcpAttempt::begin(dst, 443).is_none());
+        assert!(matches!(TcpAttempt::begin(dst, 443), Err(TcpSetupError::Unavailable)));
         let key = (dst.to_string(), 443);
         let state = TCP_BACKOFF.lock();
         let entry = state.get(&key).unwrap();
@@ -2339,7 +2473,7 @@ mod fallback_regression_tests {
         drop(state);
         TCP_BACKOFF.lock().remove(&key);
         drop(TcpAttempt::begin(dst, 443).unwrap());
-        assert!(TcpAttempt::begin(dst, 443).is_some());
+        assert!(TcpAttempt::begin(dst, 443).is_ok());
         TCP_BACKOFF.lock().remove(&key);
     }
     #[test]
@@ -2364,6 +2498,55 @@ mod fallback_regression_tests {
         let mut payload = Vec::new();
         reader.read_to_end(&mut payload).await.unwrap();
         assert_eq!(payload, b"first packet");
+    }
+
+    #[tokio::test]
+    async fn tcp_fallback_records_route_only_after_successful_setup() {
+        const INIT: &[u8] = b"native-init";
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let observation = || {
+                let summary = STATS.summary();
+                summary.rsplit_once(" upstream_route=").unwrap().1.to_owned()
+            };
+            let attempt = async |port| {
+                let (reader, _client) = tokio::io::duplex(64);
+                connect_tcp_fallback(
+                    &mut BufReader::new(reader),
+                    "127.0.0.1",
+                    port,
+                    INIT,
+                    "local route test",
+                )
+                .await
+            };
+
+            // Keep this port reserved with no listener so the connect is refused.
+            let refused = tokio::net::TcpSocket::new_v4().unwrap();
+            refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let before = observation();
+            assert!(matches!(attempt(refused.local_addr().unwrap().port()).await, Err(TcpSetupError::Unavailable)));
+            assert_eq!(observation(), before);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (established, received) = tokio::join!(attempt(port), async {
+                let (mut upstream, _) = listener.accept().await.unwrap();
+                let mut received = [0; INIT.len()];
+                upstream.read_exact(&mut received).await.unwrap();
+                received
+            });
+            assert!(established.is_ok());
+            assert_eq!(received.as_slice(), INIT);
+            let timestamp = observation()
+                .strip_prefix("telegram_tcp upstream_at_ms=")
+                .expect("the established TCP route should be visible")
+                .parse::<u64>()
+                .unwrap();
+            assert!(timestamp > 0);
+        })
+        .await
+        .expect("both loopback TCP attempts should finish promptly");
     }
 
     #[tokio::test]

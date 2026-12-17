@@ -1,9 +1,15 @@
 package com.amurcanov.tgwsproxy.ui
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.PersistableBundle
+import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
@@ -13,7 +19,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.*
@@ -37,6 +45,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.BuildConfig
+import com.amurcanov.tgwsproxy.ConnectionState
 import com.amurcanov.tgwsproxy.ProxyController
 import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.SettingsStore
@@ -45,13 +54,14 @@ import com.amurcanov.tgwsproxy.connectionStatusResource
 import kotlinx.coroutines.launch
 
 @Composable
-fun ConnectionTab(settingsStore: SettingsStore) {
+fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
     val isVerifiedRunning by ProxyService.isVerifiedRunning.collectAsStateWithLifecycle()
     val connectionState by ProxyService.connectionState.collectAsStateWithLifecycle()
-    val cloudflarePort80 by ProxyService.cloudflarePort80.collectAsStateWithLifecycle()
+    val lastUpstreamRoute by ProxyService.lastUpstreamRoute.collectAsStateWithLifecycle()
 
+    val portInUse = connectionState == ConnectionState.PORT_IN_USE
     val isReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
 
     // Settings
@@ -88,8 +98,10 @@ fun ConnectionTab(settingsStore: SettingsStore) {
 
     var isStarting by remember { mutableStateOf(false) }
     val statusText = when {
-        isStarting && !isRunning -> stringResource(R.string.status_connecting)
-        else -> stringResource(connectionStatusResource(connectionState, cloudflarePort80))
+        isStarting && !isRunning && !portInUse -> stringResource(R.string.status_connecting)
+        else -> stringResource(
+            connectionStatusResource(connectionState, lastUpstreamRoute?.route?.cloudflarePort80 == true),
+        )
     }
 
     LaunchedEffect(isRunning, isVerifiedRunning) {
@@ -109,6 +121,10 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val proxyUrl = "https://t.me/proxy?server=$bindIp&port=$port&secret=$fullSecret"
     
     var applyMode by rememberSaveable { mutableStateOf("packages") }
+    var showConnectionCheck by remember { mutableStateOf(false) }
+    if (showConnectionCheck) {
+        ConnectionCheckDialog(onDismiss = { showConnectionCheck = false })
+    }
 
     val connectAction = {
         if (!isRunning && !isStarting) {
@@ -186,6 +202,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
             AppSectionCard(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
             ) {
                 Column(
                     modifier = Modifier
@@ -241,20 +258,42 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                         color = statusColor,
                         textAlign = TextAlign.Center
                     )
+                    if (connectionState == ConnectionState.READY || connectionState == ConnectionState.UNVERIFIED) {
+                        lastUpstreamRoute?.let { observation ->
+                            val time = DateUtils.formatDateTime(
+                                context,
+                                observation.timeMs,
+                                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_ABBREV_MONTH or DateUtils.FORMAT_SHOW_TIME,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.last_upstream_route,
+                                    stringResource(observation.route.label),
+                                    time,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                    TextButton(onClick = { showConnectionCheck = true }) {
+                        Text(stringResource(R.string.connection_check_action))
+                    }
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Button(
-                            onClick = { 
-                                if (applyMode == "packages") {
-                                    applyToTelegramPackages(context, proxyUrl)
-                                } else {
-                                    openTelegram(context, proxyUrl)
+                            onClick = {
+                                when {
+                                    portInUse -> onOpenSettings()
+                                    applyMode == "packages" -> applyToTelegramPackages(context, proxyUrl)
+                                    else -> openTelegram(context, proxyUrl)
                                 }
                             },
-                            enabled = isRunning,
+                            enabled = isRunning || portInUse,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(52.dp),
@@ -267,26 +306,35 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                             )
                         ) {
                             Text(
-                                stringResource(R.string.apply_in_telegram),
+                                stringResource(if (portInUse) R.string.port_in_use_change else R.string.apply_in_telegram),
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            ModeChip(
-                                label = "Пакеты",
-                                selected = applyMode == "packages",
-                                modifier = Modifier.weight(1f).height(48.dp)
-                            ) { applyMode = "packages" }
-                            ModeChip(
-                                label = "Ссылка",
-                                selected = applyMode == "link",
-                                modifier = Modifier.weight(1f).height(48.dp)
-                            ) { applyMode = "link" }
+                        if (portInUse) {
+                            Text(
+                                text = stringResource(R.string.port_in_use_reapply),
+                                modifier = Modifier.fillMaxWidth(),
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                ModeChip(
+                                    label = "Пакеты",
+                                    selected = applyMode == "packages",
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) { applyMode = "packages" }
+                                ModeChip(
+                                    label = "Ссылка",
+                                    selected = applyMode == "link",
+                                    modifier = Modifier.weight(1f).height(48.dp)
+                                ) { applyMode = "link" }
+                            }
                         }
 
                         ProxyStatusPanel(
@@ -298,9 +346,11 @@ fun ConnectionTab(settingsStore: SettingsStore) {
 
                         Surface(
                             onClick = {
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                                cb.setPrimaryClip(android.content.ClipData.newPlainText("Proxy", proxyUrl))
-                                Toast.makeText(context, context.getString(R.string.copied), Toast.LENGTH_SHORT).show()
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(proxyLinkClipboardClip(proxyUrl))
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                    Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
+                                }
                             },
                             shape = RoundedCornerShape(24.dp),
                             color = MaterialTheme.colorScheme.surface,
@@ -333,6 +383,14 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                     }
                 }
             }
+        }
+    }
+}
+
+internal fun proxyLinkClipboardClip(url: String): ClipData = ClipData.newPlainText("Proxy", url).apply {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
         }
     }
 }

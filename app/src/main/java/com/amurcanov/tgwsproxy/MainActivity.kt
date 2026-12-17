@@ -280,7 +280,7 @@ fun MainContent(settingsStore: SettingsStore, openUpdate: Boolean, onUpdateOpene
                 label = "tab_content"
             ) { page ->
                 when (page) {
-                    0 -> ConnectionTab(settingsStore)
+                    0 -> ConnectionTab(settingsStore, onOpenSettings = { selectedTab = 1 })
                     1 -> SettingsTab(settingsStore)
                     2 -> LogsTab(settingsStore)
                     3 -> InfoTab(settingsStore)

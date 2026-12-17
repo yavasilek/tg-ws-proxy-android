@@ -1,6 +1,10 @@
 //! Native equivalent of Flowseal's cf_h2.py and h2_transport.py (50d539c).
 //! One verified TLS/H2 connection per host, bounded multiplexing and native MTProto framing.
 use crate::balancer::BALANCER;
+use crate::cfproxy::{
+    cfproxy_429_cooldown_remaining, clear_cfproxy_429_cooldown, mark_cfproxy_429_from_header,
+    normalize_cf_domain,
+};
 use crate::config::*;
 use crate::crypto::TrackedStream;
 use crate::{ldebug, linfo, lwarn};
@@ -79,6 +83,7 @@ struct Reply {
 
 pub struct Lane {
     host: String,
+    base_domain: String,
     sender: h2::client::SendRequest<Bytes>,
     slots: Arc<Semaphore>,
     uploads: Arc<Semaphore>,
@@ -88,7 +93,7 @@ pub struct Lane {
 }
 
 impl Lane {
-    async fn connect(host: &str, cancel: CancellationToken) -> Result<Arc<Self>, Error> {
+    async fn connect(host: &str, base_domain: &str, cancel: CancellationToken) -> Result<Arc<Self>, Error> {
         let socket = TcpStream::connect((host, 443)).await?;
         socket.set_nodelay(true)?;
         let name = rustls_pki_types::ServerName::try_from(host.to_string())
@@ -99,10 +104,12 @@ impl Lane {
         if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
             return Err(Error::Io("H2 ALPN was not negotiated".into()));
         }
-        Self::from_io(host.to_string(), tls, cancel).await
+        Self::from_io(host.to_string(), base_domain.to_string(), tls, cancel).await
     }
 
-    async fn from_io<T>(host: String, io: T, cancel: CancellationToken) -> Result<Arc<Self>, Error>
+    async fn from_io<T>(
+        host: String, base_domain: String, io: T, cancel: CancellationToken,
+    ) -> Result<Arc<Self>, Error>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -119,6 +126,7 @@ impl Lane {
         STATS.h2_tcp_connections.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Self {
             host,
+            base_domain,
             sender,
             slots: Arc::new(Semaphore::new(64)),
             uploads: Arc::new(Semaphore::new(LANE_BYTES)),
@@ -136,6 +144,23 @@ impl Lane {
             .store((now_monotonic() + COOLDOWN).to_bits(), Ordering::Relaxed);
     }
 
+    fn check_quota(&self) -> Result<(), Error> {
+        if cfproxy_429_cooldown_remaining(&self.base_domain) > Duration::ZERO {
+            return Err(Error::Transport(-429));
+        }
+        Ok(())
+    }
+
+    fn check_rate_limit_response(&self, response: &http::Response<h2::RecvStream>) -> Result<(), Error> {
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = response.headers().get(http::header::RETRY_AFTER)
+                .and_then(|header| header.to_str().ok());
+            mark_cfproxy_429_from_header(&self.base_domain, retry_after);
+            return Err(Error::Transport(-429));
+        }
+        Ok(())
+    }
+
     async fn preflight(&self) -> Result<(), Error> {
         let mut sender = self.sender.clone().ready().await?;
         let request = Request::builder()
@@ -143,9 +168,12 @@ impl Lane {
             .uri(format!("https://{}/api", self.host))
             .body(())
             .unwrap();
+        self.check_quota()?;
         let (response, _) = sender.send_request(request, true)?;
         let response = response.await?;
+        self.check_rate_limit_response(&response)?;
         if response.status().is_success() || matches!(response.status().as_u16(), 405 | 501) {
+            clear_cfproxy_429_cooldown(&self.base_domain);
             Ok(())
         } else {
             Err(Error::Io(format!(
@@ -161,6 +189,7 @@ impl Lane {
         progress: Arc<Progress>,
         channel_budget: Arc<Semaphore>,
     ) -> Result<Reply, Error> {
+        self.check_quota()?;
         let request = async {
             let _slot = timed(self.slots.acquire())
                 .await?
@@ -177,6 +206,7 @@ impl Lane {
                 .header("content-length", body.len())
                 .body(())
                 .unwrap();
+            self.check_quota()?;
             let (response, mut stream) = sender.send_request(request, body.is_empty())?;
             progress.phase.store(1, Ordering::Relaxed);
             let mut offset = 0;
@@ -200,7 +230,8 @@ impl Lane {
             STATS.h2_requests.fetch_add(1, Ordering::Relaxed);
             let response = timed(response).await??;
             progress.phase.store(3, Ordering::Relaxed);
-            if matches!(response.status().as_u16(), 403 | 404 | 429 | 444) {
+            self.check_rate_limit_response(&response)?;
+            if matches!(response.status().as_u16(), 403 | 404 | 444) {
                 return Err(Error::Transport(-(response.status().as_u16() as i32)));
             }
             if response.status() != StatusCode::OK {
@@ -262,6 +293,7 @@ impl Lane {
                     return Err(Error::Transport(code));
                 }
             }
+            clear_cfproxy_429_cooldown(&self.base_domain);
             Ok(Reply {
                 body: content.freeze(),
                 _budget: budget,
@@ -307,9 +339,12 @@ impl H2Pool {
             return None;
         }
         let setup = async {
-            let domains = BALANCER.read().get_domains_for_dc(dc);
-            for base in domains {
-                if cf.is_cooling(&base, true) {
+            let domains = BALANCER.read().h2_domains(dc);
+            for raw_base in domains {
+                let base = normalize_cf_domain(&raw_base);
+                if base.is_empty() || cf.is_cooling(&base, true)
+                    || cfproxy_429_cooldown_remaining(&base) > Duration::ZERO
+                {
                     continue;
                 }
                 let host = format!("kws{}.{}", dc, base);
@@ -324,6 +359,9 @@ impl H2Pool {
                     .or_insert_with(|| Arc::new(Mutex::new(None)))
                     .clone();
                 let mut guard = slot.lock().await;
+                if cfproxy_429_cooldown_remaining(&base) > Duration::ZERO {
+                    continue;
+                }
                 if let Some(lane) = guard.as_ref() {
                     if lane.cooling() {
                         continue;
@@ -334,7 +372,7 @@ impl H2Pool {
                     *guard = None;
                 }
                 let result = async {
-                    let lane = Lane::connect(&host, self.cancel.child_token()).await?;
+                    let lane = Lane::connect(&host, &base, self.cancel.child_token()).await?;
                     lane.preflight().await?;
                     Ok::<_, Error>(lane)
                 }
@@ -344,16 +382,18 @@ impl H2Pool {
                         if self.cancel.is_cancelled() {
                             return None;
                         }
+                        if lane.check_quota().is_err() {
+                            continue;
+                        }
                         *guard = Some(lane.clone());
-                        BALANCER.write().update_domain_for_dc(dc, &base);
+                        BALANCER.write().remember_h2(dc, &raw_base);
                         linfo!("[{}] ROUTE DC{} media -> H2 {}", label, dc, host);
                         return Some(lane);
                     }
                     Err(error) => {
-                        self.failed
-                            .lock()
-                            .await
-                            .insert(host.clone(), now_monotonic() + COOLDOWN);
+                        if !matches!(&error, Error::Transport(-429)) {
+                            self.failed.lock().await.insert(host.clone(), now_monotonic() + COOLDOWN);
+                        }
                         STATS.h2_errors.fetch_add(1, Ordering::Relaxed);
                         ldebug!("H2 preflight {} failed: {:?}", host, error);
                     }
@@ -703,7 +743,7 @@ mod tests {
             }
         });
         (
-            Lane::from_io("test.example".into(), client, cancel.child_token())
+            Lane::from_io("test.example".into(), "test.example".into(), client, cancel.child_token())
                 .await
                 .unwrap(),
             cancel,
@@ -768,7 +808,7 @@ mod tests {
             let _request=connection.accept().await.unwrap().unwrap();
             std::future::pending::<()>().await;
         });
-        let lane=Lane::from_io("test.example".into(),client,cancel.child_token()).await.unwrap();
+        let lane=Lane::from_io("test.example".into(),"test.example".into(),client,cancel.child_token()).await.unwrap();
         let budget=Arc::new(Semaphore::new(CHANNEL_BYTES));let worker=lane.clone();let b=budget.clone();
         let request=tokio::spawn(async move {worker.post(Bytes::from(vec![1;24]),Arc::new(Progress::default()),b).await});
         tokio::time::sleep(Duration::from_millis(10)).await;cancel.cancel();
@@ -776,6 +816,57 @@ mod tests {
         assert_eq!(lane.slots.available_permits(),64);assert_eq!(lane.uploads.available_permits(),LANE_BYTES);
         assert_eq!(budget.available_permits(),CHANNEL_BYTES);
     }
+
+    #[tokio::test]
+    async fn connection_loss_releases_requests_waiting_for_headers_and_body() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (disconnect, wait_to_disconnect) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let mut connection = h2::server::handshake(server).await.unwrap();
+                let (_request, mut response) = connection.accept().await.unwrap().unwrap();
+                let _waiting_for_headers = connection.accept().await.unwrap().unwrap();
+                let mut stream = response.send_response(http::Response::new(()), false).unwrap();
+                stream.send_data(Bytes::from_static(b"part"), false).unwrap();
+
+                // Keep driving the peer until the client has buffered the partial body.
+                tokio::select! {
+                    _ = wait_to_disconnect => {}
+                    _ = connection.accept() => panic!("peer disconnected before the test signal"),
+                }
+            });
+
+            let lane = Lane::from_io("test.example".into(), "test.example".into(), client, CancellationToken::new())
+                .await
+                .unwrap();
+            let budget = Arc::new(Semaphore::new(CHANNEL_BYTES));
+            let post = || lane.post(
+                Bytes::from_static(b"body"),
+                Arc::new(Progress::default()),
+                budget.clone(),
+            );
+            let (first, second, ()) = tokio::join!(post(), post(), async {
+                while budget.available_permits() == CHANNEL_BYTES {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(lane.slots.available_permits(), 62);
+                assert_eq!(lane.replies.available_permits(), LANE_BYTES - 4);
+                disconnect.send(()).unwrap();
+            });
+
+            assert!(matches!(first, Err(Error::Io(_))));
+            assert!(matches!(second, Err(Error::Io(_))));
+            lane.cancel.cancelled().await;
+            peer.await.unwrap();
+            assert_eq!(lane.slots.available_permits(), 64);
+            assert_eq!(lane.uploads.available_permits(), LANE_BYTES);
+            assert_eq!(lane.replies.available_permits(), LANE_BYTES);
+            assert_eq!(budget.available_permits(), CHANNEL_BYTES);
+        })
+        .await
+        .expect("H2 peer disconnect should release both requests without a response timeout");
+    }
+
     #[tokio::test]
     async fn endpoint_errors_survive_http_status_and_binary_payload() {
         for (status, body) in [
@@ -793,6 +884,60 @@ mod tests {
             assert!(matches!(result, Err(Error::Transport(-404))));
             assert!(!lane.cooling());
             cancel.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn http_429_preflight_and_post_share_the_websocket_rate_limit() {
+        for (method, domain) in [
+            (Method::HEAD, "h2-head-quota.co.uk"),
+            (Method::POST, "h2-post-quota.co.uk"),
+        ] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let expected_method = method.clone();
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peer_requests = requests.clone();
+            let peer = tokio::spawn(async move {
+                let mut server = h2::server::handshake(server).await.unwrap();
+                while let Some(Ok((request, mut response))) = server.accept().await {
+                    assert_eq!(request.method(), &expected_method);
+                    peer_requests.fetch_add(1, Ordering::Relaxed);
+                    let rate_limited = http::Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(http::header::RETRY_AFTER, "120")
+                        .body(())
+                        .unwrap();
+                    response.send_response(rate_limited, true).unwrap();
+                }
+            });
+            let lane = Lane::from_io(
+                format!("kws2.{domain}"),
+                domain.to_ascii_uppercase(),
+                client,
+                CancellationToken::new(),
+            ).await.unwrap();
+            let post = || lane.post(
+                Bytes::new(),
+                Arc::new(Progress::default()),
+                Arc::new(Semaphore::new(CHANNEL_BYTES)),
+            );
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let first = if method == Method::HEAD {
+                    lane.preflight().await
+                } else {
+                    post().await.map(|_| ())
+                };
+                assert!(matches!(first, Err(Error::Transport(-429))));
+                clear_cfproxy_429_cooldown(domain);
+                assert!(cfproxy_429_cooldown_remaining(domain) > Duration::from_secs(100));
+                assert!(matches!(lane.preflight().await, Err(Error::Transport(-429))));
+                assert!(matches!(post().await, Err(Error::Transport(-429))));
+            }).await.unwrap();
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+            CFPROXY_429.write().remove(domain);
+            drop(lane);
+            peer.await.unwrap();
         }
     }
     #[tokio::test]
@@ -912,7 +1057,7 @@ mod tests {
                 });
             }
         });
-        let lane = Lane::from_io("test.example".into(), client_io, stop.child_token())
+        let lane = Lane::from_io("test.example".into(), "test.example".into(), client_io, stop.child_token())
             .await
             .unwrap();
         let (mut client, server) = tokio::io::duplex(4096);

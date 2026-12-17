@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="connection_check_action">Проверить соединение</string>
+    <string name="connection_check_title">Проверка соединения</string>
+    <string name="connection_check_running">Проверяем соединение…</string>
+    <string name="connection_check_scope">Каждый маршрут проверяется обычным подключением к дата-центру 2 Telegram.</string>
+    <string name="connection_check_scope_test">Каждый маршрут проверяется обычным подключением к тестовому дата-центру 2 Telegram.</string>
+    <string name="connection_check_retry">Проверить снова</string>
+    <string name="connection_check_local_ready">Локальный прокси слушает порт.</string>
+    <string name="connection_check_local_stopped">Прокси остановлен. Запустите его и повторите проверку.</string>
+    <string name="connection_check_local_starting">Прокси запускается. Повторите проверку после запуска.</string>
+    <string name="connection_check_local_port_in_use">Порт прокси занят. Освободите его или измените порт в настройках приложения.</string>
+    <string name="connection_check_local_no_network">Локальный прокси слушает порт. Android сообщает, что сети нет.</string>
+    <string name="connection_check_local_failed">Не удалось подключиться к локальному прокси.</string>
+    <string name="connection_check_local_changed">Прокси остановился или перезапустился во время проверки. Повторите проверку.</string>
+    <string name="connection_check_local_unavailable">Проверка соединения недоступна. Попробуйте ещё раз.</string>
+    <string name="connection_check_no_results">Результатов проверки маршрутов нет.</string>
+    <string name="connection_check_telegram_answered">Получен ответ MTProto</string>
+    <string name="connection_check_stage_passed">Этап %1$s пройден</string>
+    <string name="connection_check_stage_failed">Ошибка на этапе %1$s</string>
+    <string name="connection_check_stage_timeout">Истекло время ожидания на этапе %1$s</string>
+    <string name="connection_check_with_duration">%1$s · %2$d мс</string>
+    <string name="connection_check_cloudflare_sample">Проверка охватывает до трёх доменов из списка Cloudflare.</string>
+</resources>

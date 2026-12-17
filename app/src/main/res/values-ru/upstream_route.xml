@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="last_upstream_route">Последний выбранный маршрут · %1$s · %2$s</string>
+    <string name="upstream_route_direct_ws">Прямой WebSocket</string>
+    <string name="upstream_route_worker_tls">Cloudflare Worker (TLS)</string>
+    <string name="upstream_route_worker_http">Cloudflare Worker (HTTP)</string>
+    <string name="upstream_route_cf_tls">Cloudflare WebSocket (TLS)</string>
+    <string name="upstream_route_cf_http">Cloudflare WebSocket (HTTP)</string>
+    <string name="upstream_route_cf_h2">Cloudflare HTTP/2</string>
+    <string name="upstream_route_telegram_tcp">Telegram TCP</string>
+</resources>

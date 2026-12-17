@@ -5,8 +5,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.ActivityNotFoundException
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
+import android.provider.Settings
 import android.widget.Toast
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -38,6 +41,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.ProxyService
+import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -445,12 +449,69 @@ fun SettingsTab(settingsStore: SettingsStore) {
                     onCheckedChange = null
                 )
             }
+
+            AutostartHelp()
         }
 
         Spacer(Modifier.height(12.dp))
         EngineSettingsSection(settingsStore, isRunning, cfEnabled)
         Spacer(Modifier.height(12.dp))
     }
+}
+
+@Composable
+private fun AutostartHelp() {
+    val context = LocalContext.current
+    val firmwareHint = remember { autostartFirmwareHint(Build.MANUFACTURER, Build.BRAND) }
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.autostart_help_background),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (firmwareHint != null) {
+            Text(
+                text = stringResource(firmwareHint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        TextButton(onClick = { openAutostartAppSettings(context) }) {
+            Text(stringResource(R.string.autostart_help_open_app_settings))
+        }
+    }
+}
+
+@StringRes
+internal fun autostartFirmwareHint(manufacturer: String, brand: String): Int? {
+    for (name in listOf(brand, manufacturer)) {
+        when (name.trim().lowercase()) {
+            "xiaomi", "redmi", "poco" -> return R.string.autostart_help_xiaomi
+            "huawei", "honor" -> return R.string.autostart_help_huawei
+            "oppo", "oplus", "realme", "oneplus", "vivo", "iqoo" -> return R.string.autostart_help_oem
+            "samsung" -> return R.string.autostart_help_samsung
+        }
+    }
+    return null
+}
+
+internal fun openAutostartAppSettings(context: Context) {
+    val appSettings = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null)
+    )
+    for (intent in listOf(appSettings, Intent(Settings.ACTION_SETTINGS))) {
+        try {
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        } catch (_: ActivityNotFoundException) {
+        } catch (_: SecurityException) {
+        }
+    }
+    Toast.makeText(context, R.string.autostart_help_settings_unavailable, Toast.LENGTH_SHORT).show()
 }
 
 @Composable

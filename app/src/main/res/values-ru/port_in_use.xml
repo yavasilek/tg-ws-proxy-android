@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="status_port_in_use">Порт уже занят</string>
+    <string name="port_in_use_change">Изменить порт</string>
+    <string name="port_in_use_reapply">После смены порта повторно подключите прокси в Telegram.</string>
+</resources>

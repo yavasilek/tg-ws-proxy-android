@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="connection_check_action">Check connection</string>
+    <string name="connection_check_title">Connection check</string>
+    <string name="connection_check_running">Checking connection…</string>
+    <string name="connection_check_scope">Checks a standard connection to Telegram data center 2 on each listed route.</string>
+    <string name="connection_check_scope_test">Checks a standard connection to Telegram test data center 2 on each listed route.</string>
+    <string name="connection_check_retry">Check again</string>
+    <string name="connection_check_local_ready">The local proxy is listening.</string>
+    <string name="connection_check_local_stopped">The proxy is stopped. Start it, then check the connection again.</string>
+    <string name="connection_check_local_starting">The proxy is starting. Try again once it has started.</string>
+    <string name="connection_check_local_port_in_use">The proxy port is in use. Free it or change the port in the app settings.</string>
+    <string name="connection_check_local_no_network">The local proxy is listening. Android reports no network connection.</string>
+    <string name="connection_check_local_failed">Could not connect to the local proxy.</string>
+    <string name="connection_check_local_changed">The proxy stopped or restarted during the check. Try again.</string>
+    <string name="connection_check_local_unavailable">The connection check is unavailable. Try again.</string>
+    <string name="connection_check_no_results">No route results are available.</string>
+    <string name="connection_check_telegram_answered">MTProto reply received</string>
+    <string name="connection_check_stage_passed">%1$s confirmed</string>
+    <string name="connection_check_stage_failed">Failed at %1$s</string>
+    <string name="connection_check_stage_timeout">Timed out at %1$s</string>
+    <string name="connection_check_with_duration">%1$s · %2$d ms</string>
+    <string name="connection_check_cloudflare_sample">Checks up to three domains from the Cloudflare list.</string>
+</resources>
