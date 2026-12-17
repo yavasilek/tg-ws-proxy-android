@@ -2185,9 +2185,6 @@ pub(crate) async fn run_proxy(
 
     TCP_BACKOFF.lock().clear();
     let mut background = JoinSet::new();
-    if CFPROXY_ENABLED.load(Ordering::Relaxed) {
-        background.spawn(refresh_cfproxy_domains());
-    }
     let masking_domain = FAKE_TLS_DOMAIN.read().clone();
     tokio::select! { _=cancel_root.cancelled()=>return Ok(()), _=faketls::profile_masking_site(&masking_domain)=>{} }
 

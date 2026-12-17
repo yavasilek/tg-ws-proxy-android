@@ -3,7 +3,6 @@ use crate::ws::{is_http_status_error, ws_connect_detailed, RawWebSocket, WsConne
 use crate::{ldebug, lerror, linfo, lwarn};
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Semaphore;
@@ -56,34 +55,7 @@ pub fn normalize_cf_domain(s: &str) -> String {
 }
 
 pub fn default_cfproxy_domains() -> Vec<String> {
-    let mut domains = Vec::with_capacity(CFPROXY_ENC.len());
-    for enc in CFPROXY_ENC {
-        let d = normalize_cf_domain(enc);
-        if !d.is_empty() {
-            domains.push(d);
-        }
-    }
-    domains
-}
-
-pub fn merge_cfproxy_domains(lists: &[Vec<String>]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut merged = Vec::new();
-    for list in lists {
-        for raw in list {
-            let d = normalize_cf_domain(raw);
-            if d.is_empty() || seen.contains(&d) {
-                continue;
-            }
-            // Дополнительно валидируем как в _normalize_domain_pool оригинала.
-            if !crate::config::is_valid_domain(&d) {
-                continue;
-            }
-            seen.insert(d.clone());
-            merged.push(d);
-        }
-    }
-    merged
+    normalize_domain_pool(&CFPROXY_ENC.iter().map(|s| normalize_cf_domain(s)).collect::<Vec<_>>())
 }
 
 // ---------------------------------------------------------------------------
@@ -194,210 +166,12 @@ pub async fn acquire_cfproxy_attempt_slot() -> Option<tokio::sync::SemaphorePerm
 }
 
 // ---------------------------------------------------------------------------
-// Cache files
-// ---------------------------------------------------------------------------
-
-fn cfproxy_cache_path() -> Option<PathBuf> {
-    let dir = CFPROXY.read().cache_dir.trim().to_string();
-    if dir.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(dir).join(CFPROXY_CACHE_FILE_NAME))
-}
-
-// Активный домен больше не сохраняется в отдельный файл. Балансер работает в памяти.
-
-fn load_cfproxy_domains_from_cache() -> Vec<String> {
-    let path = match cfproxy_cache_path() {
-        Some(p) => p,
-        None => return Vec::new(),
-    };
-    let data = match std::fs::read_to_string(&path) {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
-    let list: Vec<String> = data.split('\n').map(|s| s.to_string()).collect();
-    merge_cfproxy_domains(&[list])
-}
-
-fn save_cfproxy_domains_to_cache(domains: &[String]) {
-    let path = match cfproxy_cache_path() {
-        Some(p) => p,
-        None => return,
-    };
-    if domains.is_empty() {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            ldebug!(" CF: кеш создать не удалось: {}", e);
-            return;
-        }
-    }
-    let data = domains.join("\n");
-    if let Err(e) = std::fs::write(&path, data) {
-        ldebug!(" CF: кеш сохранить не удалось: {}", e);
-    }
-}
-
-fn should_refresh_cfproxy_domains() -> bool {
-    let path = match cfproxy_cache_path() {
-        Some(p) => p,
-        None => return true,
-    };
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(_) => return true,
-    };
-    let modified = match meta.modified() {
-        Ok(t) => t,
-        Err(_) => return true,
-    };
-    match modified.elapsed() {
-        Ok(elapsed) => elapsed >= CFPROXY_REFRESH_INTERVAL,
-        Err(_) => true,
-    }
-}
-
+// Relay updates are delivered only in signed app releases. Ignore legacy disk caches.
 pub fn init_cfproxy_domains() {
-    let defaults = default_cfproxy_domains();
-    let cached = load_cfproxy_domains_from_cache();
-
     let mut cfg = CFPROXY.write();
-    let user_domains = coerce_domain_list_str(&cfg.user_domain);
-    if !user_domains.is_empty() {
-        cfg.domains = user_domains;
-        crate::balancer::BALANCER
-            .write()
-            .update_domains_list(&cfg.domains);
-        return;
-    }
-
-    if !cached.is_empty() {
-        let n = cached.len();
-        cfg.domains = merge_cfproxy_domains(&[cached, defaults]);
-        crate::balancer::BALANCER
-            .write()
-            .update_domains_list(&cfg.domains);
-        drop(cfg);
-        linfo!(" CF: кеш доменов загружен ({} шт.)", n);
-    } else {
-        cfg.domains = defaults;
-        crate::balancer::BALANCER
-            .write()
-            .update_domains_list(&cfg.domains);
-    }
-}
-
-pub async fn refresh_cfproxy_domains() {
-    // Порт proxy/config.py::start_cfproxy_domain_refresh: сначала пробуем
-    // обновить сразу (до 3 попыток), затем раз в час фоновым таском.
-    // На мобиле уважаем свежесть дискового кеша для первой попытки.
-    if should_refresh_cfproxy_domains() {
-        for _ in 0..3 {
-            if try_refresh_cfproxy_domains().await {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-        if CFPROXY.read().domains.is_empty() {
-            ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
-        }
-    } else {
-        ldebug!(" CF: кеш свежий, откладываю обновление списка на час");
-    }
-    loop {
-        tokio::time::sleep(CFPROXY_REFRESH_INTERVAL).await;
-        try_refresh_cfproxy_domains().await;
-    }
-}
-
-pub async fn try_refresh_cfproxy_domains() -> bool {
-    let has_user = !CFPROXY.read().user_domain.is_empty();
-    if has_user {
-        return true;
-    }
-
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-
-    // Cache-buster как в оригинале ("?" + 7 случайных букв), UA tg-ws-proxy.
-    let nonce: String = {
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        (0..7).map(|_| rng.gen_range(b'a'..=b'z') as char).collect()
-    };
-    let url = format!("{}?{}", CFPROXY_DOMAINS_URL, nonce);
-    let resp = match client
-        .get(&url)
-        .header("User-Agent", "tg-ws-proxy")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            ldebug!(" CF: GitHub недоступен: {}", e);
-            return false;
-        }
-    };
-    if resp.status().as_u16() != 200 {
-        ldebug!(" CF: GitHub вернул {}", resp.status().as_u16());
-        return false;
-    }
-    let body = match resp.text().await {
-        Ok(b) => b,
-        Err(e) => {
-            ldebug!(" CF: список доменов прочитать не удалось: {}", e);
-            return false;
-        }
-    };
-
-    let mut fetched_raw = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        fetched_raw.push(line.to_string());
-    }
-
-    // Валидация пула как в оригинале: минимум CFPROXY_MIN_VALID_DOMAINS
-    // валидных доменов, иначе игнорируем payload и остаёмся на текущем пуле.
-    let decoded: Vec<String> = fetched_raw.iter().map(|d| normalize_cf_domain(d)).collect();
-    let pool = normalize_domain_pool(&decoded);
-    if pool.len() >= CFPROXY_MIN_VALID_DOMAINS {
-        let merged = merge_cfproxy_domains(&[pool.clone(), default_cfproxy_domains()]);
-        {
-            let mut cfg = CFPROXY.write();
-            if !cfg.user_domain.is_empty() {
-                return true;
-            }
-            cfg.domains = merged.clone();
-            crate::balancer::BALANCER
-                .write()
-                .update_domains_list(&cfg.domains);
-        }
-        save_cfproxy_domains_to_cache(&merged);
-        linfo!(" CF: список доменов обновлен ({} шт.)", pool.len());
-        return true;
-    }
-
-    if !fetched_raw.is_empty() {
-        lwarn!(
-            " CF: игнорирую список доменов (total={}, valid={}, need>={}); остаюсь на текущем пуле",
-            fetched_raw.len(),
-            pool.len(),
-            CFPROXY_MIN_VALID_DOMAINS
-        );
-    } else {
-        ldebug!(" CF: обновить список доменов не удалось (пустой ответ), остаюсь на кеше/встроенном списке");
-    }
-    false
+    let custom = coerce_domain_list_str(&cfg.user_domain);
+    cfg.domains = if custom.is_empty() { default_cfproxy_domains() } else { custom };
+    crate::balancer::BALANCER.write().update_domains_list(&cfg.domains);
 }
 
 // ---------------------------------------------------------------------------
@@ -424,24 +198,6 @@ pub(crate) fn clear_doh_cache() {
     DOH_CACHE.write().clear();
 }
 
-fn pick_preferred_ip(candidates: &[String]) -> String {
-    let mut fallback_v6 = String::new();
-    for c in candidates {
-        let c = c.trim();
-        if let Ok(ip) = c.parse::<std::net::IpAddr>() {
-            match ip {
-                std::net::IpAddr::V4(v4) => return v4.to_string(),
-                std::net::IpAddr::V6(v6) => {
-                    if fallback_v6.is_empty() {
-                        fallback_v6 = v6.to_string();
-                    }
-                }
-            }
-        }
-    }
-    fallback_v6
-}
-
 pub async fn resolve_doh(domain: &str) -> Option<String> {
     if let Some((ip, exp)) = DOH_CACHE.read().get(domain).cloned() {
         if Instant::now() < exp {
@@ -452,21 +208,24 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
     let endpoints = [
         "https://cloudflare-dns.com/dns-query",
         "https://dns.google/dns-query",
-        "https://dns.quad9.net/dns-query",
-        "https://dns.adguard-dns.com/dns-query",
     ];
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1500))
         .build()
         .ok()?;
 
     let mut tasks = tokio::task::JoinSet::new();
 
-    for u in endpoints {
+    // System DNS was tried by the initial dial. Avoid broadcasting queries.
+    for (index, u) in endpoints.into_iter().enumerate() {
         let client = client.clone();
         let domain = domain.to_string();
         tasks.spawn(async move {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
             let response = client
                 .get(u)
                 .query(&[("name", domain.as_str()), ("type", "A")])
@@ -479,17 +238,6 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
             response.json::<DohResponse>().await.ok()?.answer.into_iter()
                 .find(|answer| answer.type_ == 1 && answer.data.parse::<std::net::Ipv4Addr>().is_ok())
                 .map(|answer| answer.data)
-        });
-    }
-
-    // UDP-резолв через системный resolver как дополнительный кандидат
-    {
-        let domain = domain.to_owned();
-        tasks.spawn(async move {
-            let addrs = tokio::net::lookup_host((domain.as_str(), 443)).await.ok()?;
-            let ips: Vec<String> = addrs.map(|address| address.ip().to_string()).collect();
-            let preferred = pick_preferred_ip(&ips);
-            (!preferred.is_empty()).then_some(preferred)
         });
     }
 
@@ -853,6 +601,13 @@ mod tests {
         clear_cfproxy_429_cooldown(domain);
         assert!(!CFPROXY_429.read().contains_key(domain));
     }
+    #[test]
+    fn signed_release_contains_complete_valid_relay_set() {
+        let domains = default_cfproxy_domains();
+        assert_eq!(domains.len(), 20);
+        assert!(domains.iter().all(|d| is_valid_domain(d) && d.ends_with(".co.uk")));
+    }
+
 
     #[test]
     fn configured_domain_list_stays_separate_when_proxy_initializes() {

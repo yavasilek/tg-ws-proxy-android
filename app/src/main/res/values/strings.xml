@@ -136,7 +136,10 @@
     <string name="engine_h2_unavailable">HTTP/2 requires Cloudflare, TLS and production datacenters.</string>
     <string name="engine_no_secure">Use port 80 for Cloudflare</string>
     <string name="engine_cf_port80_fallback">Port 80 fallback for Cloudflare</string>
-    <string name="engine_cf_port80_fallback_help">The CDN and Workers can switch to port 80 without TLS after timeouts on port 443. Media over HTTP/2 requires TLS. Start with 443 again when the network changes.</string>
+    <string name="engine_cf_port80_fallback_help">After TLS timeouts on port 443, CDN and Workers can use port 80 without TLS. Network observers may see connection metadata and tamper with the transport. MTProto encryption remains. HTTP/2 media requires TLS. A network change resets the route to 443.</string>
+    <string name="proxy_external_title">Open proxy link?</string>
+    <string name="proxy_external_warning">The app that opens this link, possibly a browser, will receive your proxy secret. Continue only if you trust it.</string>
+    <string name="proxy_external_open">Open link</string>
     <string name="engine_workers">Cloudflare Worker domains</string>
     <string name="engine_workers_help">Optional. Separate domains with spaces or commas.</string>
     <string name="engine_fake_tls">Fake TLS domain</string>

@@ -655,7 +655,7 @@ mod tests {
                 if index == 0 {
                     let (client, _silent_peer) = tokio::io::duplex(4096);
                     let connector = tokio_rustls::TlsConnector::from(Arc::new(
-                        crate::ws::tls_config(false, false),
+                        crate::ws::tls_config(None, false),
                     ));
                     let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
                     assert!(timeout_at(
@@ -726,12 +726,7 @@ mod tests {
         use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 
         // Disposable localhost fixture, signed by the public test scalar 1.
-        let cert = STANDARD.decode(concat!(
-            "MIIBLjCB1aADAgECAgEqMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yMDAxMDEwMDAwMDBaFw00OTAxMDEwMDAwMDBa",
-            "MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v",
-            "4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfWjGDAWMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAKBggqhkjOPQQDAgNIADBFAiEAy0oqz468L43mphfMKeaYG6",
-            "dog7PS9Uwj19VMuBLt9+QCIGYckJtnRVjzFeszaLpqLl/d3z4xJlGn2xkqwCYuKNvh",
-        )).unwrap();
+        let cert = STANDARD.decode(crate::ws::LOCALHOST_CERT).unwrap();
         let key = STANDARD.decode(concat!(
             "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGhRANCAARrF9Hy4SxCR",
             "/i85uVjpEDydwN9gS3rM6D0oTlF2JjClk/jQuL+Gn+bjufrSnwPnhYrzjNXazFezsu2QGg3v1H1",
@@ -751,7 +746,7 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
         let peer = tokio::spawn(async move { acceptor.accept(server).await });
         let connector =
-            tokio_rustls::TlsConnector::from(Arc::new(crate::ws::tls_config(false, false)));
+            tokio_rustls::TlsConnector::from(Arc::new(crate::ws::tls_config(None, false)));
         let error = timeout_at(
             Instant::now() + Duration::from_secs(1),
             connector.connect(ServerName::try_from("localhost").unwrap(), client),

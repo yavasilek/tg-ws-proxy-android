@@ -419,13 +419,9 @@ pub extern "C" fn SetBufferSizeKb(kb: c_int) {
     SEND_BUF.store(n * 1024, Ordering::Relaxed);
 }
 
-/// # Safety
-/// `c_cache_dir` — валидная C-строка или null.
+/// Retained for older JNA bindings. Relay lists no longer use a writable cache.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn SetCfProxyCacheDir(c_cache_dir: *const c_char) {
-    let dir = cstr_to_string(c_cache_dir);
-    CFPROXY.write().cache_dir = dir.trim().to_string();
-}
+pub extern "C" fn SetCfProxyCacheDir(_c_cache_dir: *const c_char) {}
 
 /// # Safety
 /// `c_user_domain` — валидная C-строка или null (можно списком через , ; пробел).

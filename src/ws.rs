@@ -34,23 +34,18 @@ const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 // TLS roots and signature validation match upstream's certifi SSL contexts.
 #[derive(Debug)]
-struct FrontingVerifier(Arc<rustls::client::WebPkiServerVerifier>);
+struct FrontingVerifier(Arc<rustls::client::WebPkiServerVerifier>, ServerName<'static>);
 impl ServerCertVerifier for FrontingVerifier {
     fn verify_server_cert(
         &self,
         cert: &CertificateDer<'_>,
         chain: &[CertificateDer<'_>],
-        name: &ServerName<'_>,
+        _name: &ServerName<'_>,
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        match self.0.verify_server_cert(cert, chain, name, ocsp, now) {
-            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName))
-            | Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::NotValidForNameContext { .. },
-            )) => Ok(ServerCertVerified::assertion()),
-            result => result,
-        }
+        // The routing SNI never replaces the actual WebSocket identity.
+        self.0.verify_server_cert(cert, chain, &self.1, ocsp, now)
     }
     fn verify_tls12_signature(
         &self,
@@ -74,7 +69,7 @@ impl ServerCertVerifier for FrontingVerifier {
 }
 
 use once_cell::sync::Lazy;
-pub fn tls_config(fronting: bool, h2: bool) -> ClientConfig {
+pub fn tls_config(target: Option<ServerName<'static>>, h2: bool) -> ClientConfig {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // ring has no hybrid PQ group; this also avoids the oversized ClientHello fixed in v1.11.3.
     let mut provider = rustls::crypto::ring::default_provider();
@@ -82,13 +77,14 @@ pub fn tls_config(fronting: bool, h2: bool) -> ClientConfig {
     let builder = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("TLS versions");
-    let mut cfg = if fronting {
+    let mut cfg = if let Some(target) = target {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(FrontingVerifier(
                 rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
                     .build()
                     .expect("root store"),
+                target,
             )))
             .with_no_client_auth()
     } else {
@@ -100,9 +96,7 @@ pub fn tls_config(fronting: bool, h2: bool) -> ClientConfig {
     }
     cfg
 }
-static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| Arc::new(tls_config(false, false)));
-static TLS_CONFIG_FRONTING: Lazy<Arc<ClientConfig>> =
-    Lazy::new(|| Arc::new(tls_config(true, false)));
+static TLS_CONFIG: Lazy<Arc<ClientConfig>> = Lazy::new(|| Arc::new(tls_config(None, false)));
 
 // ---------------------------------------------------------------------------
 // WsHandshakeError
@@ -623,10 +617,6 @@ pub fn ws_handshake_timeout(total: Duration) -> Duration {
     }
 }
 
-fn server_name(domain: &str) -> ServerName<'static> {
-    ServerName::try_from(domain.to_string())
-        .unwrap_or_else(|_| ServerName::IpAddress("127.0.0.1".parse::<IpAddr>().unwrap().into()))
-}
 
 // Типизированный handshake: возвращает готовый RawWebSocket без type-erasure.
 async fn handshake_tls(
@@ -821,15 +811,16 @@ pub(crate) async fn ws_connect_detailed(
             .map_err(|e| at_stage("WebSocket", e));
     }
 
-    let sni_name = sni.unwrap_or(domain);
-    let use_fronting = sni.is_some();
-    let cfg = if use_fronting {
-        TLS_CONFIG_FRONTING.clone()
+    let parse_name = |host: &str| ServerName::try_from(host.to_owned())
+        .map_err(|_| at_stage("TLS", WsError::Other("invalid TLS host".into())));
+    let sni_server = parse_name(sni.unwrap_or(domain))?;
+    let cfg = if sni.is_some() {
+        // Never share sessions between different targets using the same SNI.
+        Arc::new(tls_config(Some(parse_name(domain)?), false))
     } else {
         TLS_CONFIG.clone()
     };
     let connector = TlsConnector::from(cfg);
-    let sni_server = server_name(sni_name);
 
     let tls_deadline = deadline.min(Instant::now() + ws_handshake_timeout(timeout));
     let tls_conn = timeout_at(
@@ -982,6 +973,15 @@ pub(crate) async fn test_socket() -> (RawWebSocket, TcpStream) {
     }, peer)
 }
 
+// Disposable localhost certificate shared with connection checks. Test builds only.
+#[cfg(test)]
+pub(crate) const LOCALHOST_CERT: &str = concat!(
+            "MIIBLjCB1aADAgECAgEqMAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDAeFw0yMDAxMDEwMDAwMDBaFw00OTAxMDEwMDAwMDBa",
+            "MBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v",
+            "4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfWjGDAWMBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAKBggqhkjOPQQDAgNIADBFAiEAy0oqz468L43mphfMKeaYG6",
+            "dog7PS9Uwj19VMuBLt9+QCIGYckJtnRVjzFeszaLpqLl/d3z4xJlGn2xkqwCYuKNvh",
+        );
+
 #[cfg(test)]
 mod tls_regression_tests {
     use super::*;
@@ -1031,7 +1031,7 @@ mod tls_regression_tests {
         let connector = TlsConnector::from(TLS_CONFIG.clone());
         let failure = tokio::time::timeout(
             Duration::from_secs(1),
-            connector.connect(server_name("relay.example"), client),
+            connector.connect(ServerName::try_from("relay.example").unwrap(), client),
         )
         .await
         .expect("TLS rejection should arrive before the deadline")
@@ -1127,6 +1127,25 @@ mod tls_regression_tests {
         ws.close().await;
     }
     #[test]
+    fn fronting_validates_the_target_even_when_the_certificate_matches_the_sni() {
+        let cert = CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(LOCALHOST_CERT).unwrap());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
+        let localhost = ServerName::try_from("localhost").unwrap();
+        let relay = ServerName::try_from("relay.example").unwrap();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+        FrontingVerifier(verifier.clone(), localhost.clone())
+            .verify_server_cert(&cert, &[], &relay, &[], now).unwrap();
+        let result = FrontingVerifier(verifier, relay)
+            .verify_server_cert(&cert, &[], &localhost, &[], now);
+        assert!(matches!(result, Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForNameContext { .. } |
+            rustls::CertificateError::NotValidForName
+        ))));
+    }
+
+    #[test]
     fn fronting_still_rejects_invalid_certificate_chains() {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -1134,6 +1153,7 @@ mod tls_regression_tests {
             rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
                 .build()
                 .unwrap(),
+            ServerName::try_from("relay.example").unwrap(),
         );
         let invalid = CertificateDer::from(vec![0u8; 16]);
         let name = ServerName::try_from("example.com").unwrap();

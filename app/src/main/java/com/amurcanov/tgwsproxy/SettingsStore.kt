@@ -11,17 +11,43 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 private val engineKey = stringPreferencesKey("engine_options_v1")
 private val autoStartOnBootKey = booleanPreferencesKey("auto_start_on_boot")
 
+// Keep the legacy file private even before the first launch after an upgrade.
+// The secret never moves. Only non-secret preferences enter the backed-up file.
+private val secretKeyPreference = stringPreferencesKey("secret_key")
+private val Context.privateStore: DataStore<Preferences> by preferencesDataStore(name = "proxy_settings")
+
+internal fun backupPreferences(source: Preferences): Preferences =
+    source.toMutablePreferences().apply { remove(secretKeyPreference) }.toPreferences()
+
+private class SplitSettings(private val context: Context) : DataMigration<Preferences> {
+    override suspend fun shouldMigrate(currentData: Preferences): Boolean =
+        currentData.asMap().isEmpty() && context.privateStore.data.first().asMap().isNotEmpty()
+
+    override suspend fun migrate(currentData: Preferences): Preferences =
+        backupPreferences(context.privateStore.data.first())
+
+    // DataStore calls this after the new file is committed. Preserve concurrent key changes.
+    override suspend fun cleanUp() {
+        context.privateStore.edit {
+            val secret = it[secretKeyPreference]
+            it.clear()
+            if (secret != null) it[secretKeyPreference] = secret
+        }
+    }
+}
+
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "proxy_settings",
-    produceMigrations = { context -> listOf(FreshInstallDefaults(context)) }
+    name = "proxy_preferences",
+    produceMigrations = { context -> listOf(SplitSettings(context), FreshInstallDefaults(context)) }
 )
 
-private class FreshInstallDefaults(private val context: Context) : DataMigration<Preferences> {
+internal class FreshInstallDefaults(private val context: Context) : DataMigration<Preferences> {
     @Suppress("DEPRECATION")
     override suspend fun shouldMigrate(currentData: Preferences): Boolean {
         if (autoStartOnBootKey in currentData && engineKey in currentData) return false
@@ -33,7 +59,7 @@ private class FreshInstallDefaults(private val context: Context) : DataMigration
     override suspend fun migrate(currentData: Preferences): Preferences =
         currentData.toMutablePreferences().apply {
             if (autoStartOnBootKey !in this) this[autoStartOnBootKey] = true
-            if (engineKey !in this) this[engineKey] = EngineOptions(cfPort80Fallback = true).toJson()
+            if (engineKey !in this) this[engineKey] = EngineOptions().toJson()
         }.toPreferences()
 
     override suspend fun cleanUp() = Unit
@@ -64,7 +90,6 @@ class SettingsStore(private val context: Context) {
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
-        val SECRET_KEY = stringPreferencesKey("secret_key")
         val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
         val LOG_SHOW_INFO = booleanPreferencesKey("log_show_info")
         val LOG_SHOW_ERROR = booleanPreferencesKey("log_show_error")
@@ -112,7 +137,7 @@ class SettingsStore(private val context: Context) {
     val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[autoStartOnBootKey] ?: false }
-    val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
+    val secretKey: Flow<String> = context.privateStore.data.map { it[secretKeyPreference] ?: "" }
 
     val logShowDebug: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_DEBUG] ?: false }
     val logShowInfo: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_INFO] ?: DEFAULT_LOG_SHOW_INFO }
@@ -133,7 +158,7 @@ class SettingsStore(private val context: Context) {
     val updateDialogLastActionAt: Flow<Long> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION_AT] ?: 0L }
 
     suspend fun saveSecretKey(key: String) {
-        context.dataStore.edit { it[Keys.SECRET_KEY] = key }
+        context.privateStore.edit { it[secretKeyPreference] = key }
     }
 
     suspend fun saveThemeMode(mode: String) {
@@ -239,7 +264,7 @@ class SettingsStore(private val context: Context) {
             it[Keys.CFPROXY_ENABLED] = cfproxyEnabled
             it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customCfDomainEnabled
             it[Keys.CUSTOM_CF_DOMAIN] = customCfDomain
-            it[Keys.SECRET_KEY] = secretKey
         }
+        saveSecretKey(secretKey)
     }
 }

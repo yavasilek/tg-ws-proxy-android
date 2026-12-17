@@ -98,7 +98,7 @@ impl Lane {
         socket.set_nodelay(true)?;
         let name = rustls_pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| Error::Io(e.to_string()))?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(crate::ws::tls_config(false, true)))
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(crate::ws::tls_config(None, true)))
             .connect(name, socket)
             .await?;
         if tls.get_ref().1.alpn_protocol() != Some(b"h2") {

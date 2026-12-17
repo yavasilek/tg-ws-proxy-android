@@ -65,11 +65,6 @@ pub const CF_WORKER_PER_DC_LIMIT: usize = 1;
 pub const WS_PATH: &str = "/apiws";
 pub const WS_PATH_TEST: &str = "/apiws_test";
 
-pub const CFPROXY_CACHE_FILE_NAME: &str = "cfproxy-domains-cache.txt";
-pub const CFPROXY_ACTIVE_FILE_NAME: &str = "cfproxy-active-domain.txt";
-// Оригинал обновляет пул раз в час (3600с) фоновым потоком.
-pub const CFPROXY_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
-pub const CFPROXY_MIN_VALID_DOMAINS: usize = 3;
 pub const CFPROXY_DIAL_PHASE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CFPROXY_FALLBACK_PARALLEL: usize = 2;
 pub const CFPROXY_429_COOLDOWN: Duration = Duration::from_secs(45);
@@ -110,7 +105,6 @@ pub struct CfproxyConfig {
     pub user_domain: String,
     pub domains: Vec<String>,
     pub active: String,
-    pub cache_dir: String,
 }
 
 pub static CFPROXY: Lazy<RwLock<CfproxyConfig>> = Lazy::new(|| {
@@ -118,7 +112,6 @@ pub static CFPROXY: Lazy<RwLock<CfproxyConfig>> = Lazy::new(|| {
         user_domain: String::new(),
         domains: Vec::new(),
         active: String::new(),
-        cache_dir: String::new(),
     })
 });
 
@@ -129,8 +122,6 @@ pub static FAKE_TLS_DOMAIN: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(Stri
 pub static CFPROXY_429: Lazy<RwLock<HashMap<String, Cfproxy429State>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
-pub const CFPROXY_DOMAINS_URL: &str =
-    "https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt";
 
 // MTProto proxy secret
 pub static PROXY_SECRET: Lazy<RwLock<String>> =

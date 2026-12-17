@@ -119,6 +119,25 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit) {
     val fullSecret = if (engineOptions.fakeTls.isBlank()) "dd$secretForUrl" else
         "ee$secretForUrl" + engineOptions.fakeTls.trim().toByteArray(Charsets.US_ASCII).joinToString("") { "%02x".format(it.toInt() and 255) }
     val proxyUrl = "https://t.me/proxy?server=$bindIp&port=$port&secret=$fullSecret"
+    var confirmExternalLink by remember(proxyUrl) { mutableStateOf(false) }
+    if (confirmExternalLink) {
+        AlertDialog(
+            onDismissRequest = { confirmExternalLink = false },
+            title = { Text(stringResource(R.string.proxy_external_title)) },
+            text = { Text(stringResource(R.string.proxy_external_warning)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmExternalLink = false
+                    openTelegram(context, proxyUrl)
+                }) { Text(stringResource(R.string.proxy_external_open)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExternalLink = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            }
+        )
+    }
     
     var applyMode by rememberSaveable { mutableStateOf("packages") }
     var showConnectionCheck by remember { mutableStateOf(false) }
@@ -290,7 +309,7 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit) {
                                 when {
                                     portInUse -> onOpenSettings()
                                     applyMode == "packages" -> applyToTelegramPackages(context, proxyUrl)
-                                    else -> openTelegram(context, proxyUrl)
+                                    else -> confirmExternalLink = true
                                 }
                             },
                             enabled = isRunning || portInUse,

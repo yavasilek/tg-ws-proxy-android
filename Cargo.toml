@@ -27,7 +27,7 @@ rand = "0.8"
 byteorder = "1"
 socket2 = "0.5"
 webpki-roots = "1"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 bytes = "1"
 h2 = "0.4"
 http = "1"

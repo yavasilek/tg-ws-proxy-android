@@ -188,7 +188,7 @@ fn build_server_hello(
     session_id: &[u8],
     info: &ClientHelloInfo,
 ) -> Vec<u8> {
-    let private = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let private = x25519_dalek::StaticSecret::from(rand::random::<[u8; 32]>());
     let public = x25519_dalek::PublicKey::from(&private);
     let mut key = Vec::new();
     let group: u16 = if info.hybrid {
@@ -266,7 +266,7 @@ pub async fn profile_masking_site(domain: &str) {
     }
     let probe = async {
         let name = rustls_pki_types::ServerName::try_from(domain.to_string()).ok()?;
-        let mut cfg = crate::ws::tls_config(false, false);
+        let mut cfg = crate::ws::tls_config(None, false);
         cfg.enable_sni = true;
         let mut hello = rustls::ClientConnection::new(std::sync::Arc::new(cfg), name).ok()?;
         let mut initial = Vec::new();
