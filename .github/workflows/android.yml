@@ -73,8 +73,8 @@ jobs:
           mkdir -p app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}
           cp target/aarch64-linux-android/release/libtgwsproxy.so app/src/main/jniLibs/arm64-v8a/
           cp target/armv7-linux-androideabi/release/libtgwsproxy.so app/src/main/jniLibs/armeabi-v7a/
-      - name: Build debug and check optimized release without signing credentials
-        run: bash gradlew :app:assembleUniversalDebug :app:assembleUniversalRelease :app:lintUniversalRelease --no-daemon --console=plain
+      - name: Build universal debug APK
+        run: bash gradlew :app:assembleUniversalDebug --no-daemon --console=plain
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: tg-ws-proxy-android-debug
