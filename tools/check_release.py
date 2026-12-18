@@ -22,16 +22,26 @@ parser.add_argument("version")
 parser.add_argument("code", type=int)
 parser.add_argument("--strip", type=Path, help="NDK llvm-strip used by AGP")
 args = parser.parse_args()
-signer = args.build_tools / ("apksigner.bat" if os.name == "nt" else "apksigner")
 aapt = args.build_tools / ("aapt.exe" if os.name == "nt" else "aapt")
-cert = subprocess.check_output([signer, "verify", "--print-certs", args.apk], text=True)
-require(re.findall(r"Signer #\d+ certificate SHA-256 digest: ([0-9a-f]+)", cert) ==
-        ["34ac36062329ad1c6719aac3e5130d499b2891769fa44ad9376782ba83470c24"],
-        "Unexpected update signer")
+require(re.fullmatch(r"\d+\.\d+\.\d+", args.version), "Expected a numeric release version")
+version = tuple(map(int, args.version.split(".")))
+if version >= (1, 3, 15):
+    require(args.code >= 145, "Rotated builds require versionCode >= 145")
+    policy = "rotated"
+elif version == (1, 3, 14):
+    require(args.code == 144, "Bridge build requires versionCode 144")
+    policy = "bridge"
+else:
+    require(args.code < 144, "Unexpected legacy versionCode")
+    policy = "legacy"
+java = Path(os.environ["JAVA_HOME"]) / "bin/java" if os.getenv("JAVA_HOME") else "java"
+subprocess.run([java, "-cp", args.build_tools / "lib/apksigner.jar",
+                Path(__file__).with_name("VerifySigners.java"), args.apk, policy], check=True)
 badging = subprocess.check_output([aapt, "dump", "badging", args.apk], encoding="utf-8")
 require(badging.startswith(f"package: name='com.yavasilek.tgwsproxy' versionCode='{args.code}' "
                            f"versionName='{args.version}' "), "Unexpected package or version")
 require("application-debuggable" not in badging, "Debuggable APK")
+require("sdkVersion:'21'" in badging.splitlines(), "Unexpected universal minSdk")
 with zipfile.ZipFile(args.apk) as apk:
     require(apk.testzip() is None and len(set(apk.namelist())) == len(apk.namelist()),
             "Corrupt or duplicate archive entries")

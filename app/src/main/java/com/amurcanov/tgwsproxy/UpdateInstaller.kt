@@ -2,6 +2,8 @@ package com.amurcanov.tgwsproxy
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.Signature
 import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
@@ -96,16 +98,54 @@ private fun openDownload(start: URL): HttpsURLConnection {
     error("Too many APK redirects")
 }
 
+internal const val ORIGINAL_CERT_SHA256 = "34ac36062329ad1c6719aac3e5130d499b2891769fa44ad9376782ba83470c24"
+internal const val PRODUCTION_CERT_SHA256 = "b71b6b1b68a4e5f9b8f5108e1db2c20dcb78432d68937aef647d3de849188b7c"
+private const val ROTATED_RELEASE_CODE = 145L
+
+private val originalHistory = listOf(ORIGINAL_CERT_SHA256)
+private val rotatedHistory = originalHistory + PRODUCTION_CERT_SHA256
+
+internal fun acceptsUpdateSigners(
+    sdk: Int,
+    candidateCode: Long,
+    installed: List<String>,
+    candidate: List<String>
+): Boolean {
+    // v3.1 uses the original signer through Android 12L. A device upgraded to
+    // Android 13 may still report the original installed signer, even for 145+.
+    if (sdk < 33 || candidateCode < ROTATED_RELEASE_CODE) {
+        return installed == originalHistory && candidate == originalHistory
+    }
+    return (installed == originalHistory || installed == rotatedHistory) && candidate == rotatedHistory
+}
+
+private fun Signature.sha256(): String =
+    MessageDigest.getInstance("SHA-256").digest(toByteArray()).joinToString("") { "%02x".format(it) }
+
+@Suppress("DEPRECATION")
+internal fun PackageInfo.signerHistory(): List<String> {
+    if (Build.VERSION.SDK_INT < 28) {
+        return listOf(checkNotNull(signatures?.singleOrNull()).sha256())
+    }
+    val info = checkNotNull(signingInfo)
+    check(!info.hasMultipleSigners())
+    val current = checkNotNull(info.apkContentsSigners?.singleOrNull())
+    val history = checkNotNull(info.signingCertificateHistory)
+    check(history.lastOrNull() == current)
+    return history.map { it.sha256() }
+}
+
 @Suppress("DEPRECATION")
 private fun checkUpdatePackage(context: Context, file: File, tag: String) {
     val packages = context.packageManager
-    val flags = PackageManager.GET_SIGNATURES
+    val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+                else PackageManager.GET_SIGNATURES
     val installed = packages.getPackageInfo(context.packageName, flags)
     val update = checkNotNull(packages.getPackageArchiveInfo(file.absolutePath, flags))
     check(update.packageName == context.packageName && update.versionName == tag.removePrefix("v"))
-    check(PackageInfoCompat.getLongVersionCode(update) > PackageInfoCompat.getLongVersionCode(installed))
-    val originalSigners = installed.signatures.orEmpty().toSet()
-    check(originalSigners.isNotEmpty() && update.signatures.orEmpty().toSet() == originalSigners)
+    val code = PackageInfoCompat.getLongVersionCode(update)
+    check(code > PackageInfoCompat.getLongVersionCode(installed))
+    check(acceptsUpdateSigners(Build.VERSION.SDK_INT, code, installed.signerHistory(), update.signerHistory()))
 }
 
 internal fun updateInstallPermission(context: Context): Intent? {

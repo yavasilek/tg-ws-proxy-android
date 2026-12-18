@@ -1,5 +1,3 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,8 +10,8 @@ android {
     defaultConfig {
         applicationId = "com.yavasilek.tgwsproxy"
         targetSdk = 35
-        versionCode = 143
-        versionName = "1.3.13"
+        versionCode = 144
+        versionName = "1.3.14"
         buildConfigField("String", "UPSTREAM_VERSION", "\"1.12.0\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -56,39 +54,17 @@ android {
         ndk { abiFilters.add("x86_64") }
     }
 
-    val localProperties = Properties()
-    val localPropertiesFile = rootProject.file("local.properties")
-    if (localPropertiesFile.exists()) {
-        localProperties.load(localPropertiesFile.inputStream())
-    }
-
-    signingConfigs {
-        create("release") {
-            val keyFile = localProperties.getProperty("KEYSTORE_FILE")
-            if (keyFile != null) {
-                // Резолвим путь: если начинается с "..", берём от корня проекта
-                val resolvedFile = if (keyFile.startsWith("..")) {
-                    // ../release.keystore -> корень проекта / release.keystore
-                    file(rootDir.resolve(keyFile.substring(3)))
-                } else {
-                    file(keyFile)
-                }
-                if (resolvedFile.exists()) {
-                    storeFile = resolvedFile
-                    storePassword = localProperties.getProperty("KEYSTORE_PASSWORD")
-                    keyAlias = localProperties.getProperty("KEY_ALIAS")
-                    keyPassword = localProperties.getProperty("KEY_PASSWORD")
-                } else {
-                    println("WARNING: Keystore file not found: $keyFile (resolved: ${resolvedFile.absolutePath})")
-                }
-            }
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
-        }
+    // The old global Android debug key is a legacy release identity on the
+    // original workstation. Never give a development build the release ID.
+    signingConfigs.getByName("debug") {
+        val dedicated = File(System.getProperty("user.home"), ".android/tgws-dev.keystore")
+        if (dedicated.isFile) storeFile = dedicated
     }
 
     buildTypes {
+        getByName("debug") {
+            applicationIdSuffix = ".debug"
+        }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -96,25 +72,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val keyFile = localProperties.getProperty("KEYSTORE_FILE")
-            val resolvedFile = if (keyFile != null && keyFile.startsWith("..")) {
-                file(rootDir.resolve(keyFile.substring(3)))
-            } else if (keyFile != null) {
-                file(keyFile)
-            } else null
-            
-            if (resolvedFile != null && resolvedFile.exists()) {
-                signingConfig = signingConfigs.getByName("release")
-                println("✅ Signing config applied: ${resolvedFile.absolutePath}")
-            } else {
-                if (providers.gradleProperty("developmentSigning").orNull == "true") {
-                    signingConfig = signingConfigs.getByName("debug")
-                    println("Development release: signed with the local debug key")
-                } else {
-                    println("Release APK will be unsigned: no keystore configured")
-                }
-                println("   Looked for: ${resolvedFile?.absolutePath ?: keyFile}")
-            }
+            // Sign outside Gradle. No release credentials enter the build daemon.
+            signingConfig = null
         }
     }
     compileOptions {
