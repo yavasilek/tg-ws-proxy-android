@@ -53,8 +53,10 @@ class VerifySigners {
             pin(certs.get(0), ORIGINAL, "lineage parent");
             pin(certs.get(1), PRODUCTION, "lineage child");
             var caps = lineage.getSignerCapabilities(certs.get(0));
+            // AndroidX declares a signature permission for non-exported receivers.
+            // Without permission continuity, an in-place update fails with DUPLICATE_PERMISSION.
             require(caps.hasInstalledData() && !caps.hasRollback() && !caps.hasSharedUid()
-                    && !caps.hasPermission() && !caps.hasAuth(), "Only installed-data may be granted");
+                    && caps.hasPermission() && !caps.hasAuth(), "Require only installed-data and permission");
         }
         pin(only(result.getSignerCertificates(), "current"), rotated ? PRODUCTION : ORIGINAL, "current");
     }
