@@ -49,10 +49,30 @@ class ServiceRecoveryTest {
         instrumentation.uiAutomation.executeShellCommand(command)
     ).bufferedReader().use { it.readText().trim() }
 
+    private fun awaitShutdown() {
+        await {
+            !ProxyService.isRunning.value &&
+                shell("dumpsys activity services ${context.packageName}").lineSequence()
+                    .none { "ServiceRecord{" in it && "ProxyService" in it }
+        }
+    }
+
     @After fun stop() {
-        command(ProxyService.ACTION_STOP)
-        await { !ProxyService.isRunning.value }
-        SystemClock.sleep(200)
+        if (ProxyService.isRunning.value) command(ProxyService.ACTION_STOP)
+        awaitShutdown()
+    }
+
+    @Test fun rapidStopAndStartDoesNotKillPendingForegroundCommand() {
+        val port = ServerSocket(0).use { it.localPort }
+        repeat(6) {
+            command(ProxyService.ACTION_STOP)
+            command(ProxyService.ACTION_START, port)
+            command(ProxyService.ACTION_STOP)
+            awaitShutdown()
+            ServerSocket(port).close()
+        }
+        command(ProxyService.ACTION_START, port)
+        await { ProxyService.isVerifiedRunning.value }
     }
 
     @Test fun stopDuringStartupDoesNotResurrectListener() {

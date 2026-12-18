@@ -35,6 +35,7 @@ class ProxyService : Service() {
     private var notificationStartedAtMs: Long = 0L
     @Volatile
     private var stopInProgress = false
+    private var lastDeliveredStartId = 0
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var requested = false
     private var generation = 0
@@ -103,6 +104,7 @@ class ProxyService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastDeliveredStartId = startId
         // Even a redundant start racing a stop must acknowledge startForegroundService.
         if (intent?.action == ACTION_START) promoteToForeground()
         when (intent?.action) {
@@ -133,7 +135,7 @@ class ProxyService : Service() {
                     Log.w(TAG, "Service restarted by system, re-starting proxy")
                     startProxy(lastBindIp, lastPort, lastIps, lastPoolSize, lastCfEnabled, lastCfPriority, lastCfDomain, lastSecretKey, lastEngineOptions)
                 } else {
-                    stopSelf()
+                    stopSelfResult(startId)
                 }
             }
         }
@@ -463,9 +465,13 @@ class ProxyService : Service() {
                 catch (e: LinkageError) { Log.w(TAG, "Native library unavailable", e) }
             }
             updateRunningState(false)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
-            else { @Suppress("DEPRECATION") stopForeground(true) }
-            stopSelf()
+            // Android may have accepted a new foreground start while native shutdown
+            // was running. Leave that command alive until onStartCommand receives it.
+            stopInProgress = false
+            if (stopSelfResult(lastDeliveredStartId)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
+                else { @Suppress("DEPRECATION") stopForeground(true) }
+            }
         }
     }
 
