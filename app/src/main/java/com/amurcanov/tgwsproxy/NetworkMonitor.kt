@@ -28,7 +28,11 @@ class NetworkMonitor(context: Context, private val changed: (NetworkSnapshot) ->
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             handler.post {
-                if (registered && current != network) { current = network; blocked = false }
+                if (registered && current != network) {
+                    current = network
+                    blocked = false
+                    latest = NetworkSnapshot(network.toString(), false, false)
+                }
             }
         }
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
@@ -54,7 +58,9 @@ class NetworkMonitor(context: Context, private val changed: (NetworkSnapshot) ->
             handler.post {
                 if (registered && current == network) {
                     current = null
-                    changed(NetworkSnapshot(null, false, false))
+                    blocked = false
+                    latest = NetworkSnapshot(null, false, false)
+                    changed(latest)
                 }
             }
         }
@@ -89,6 +95,21 @@ class NetworkMonitor(context: Context, private val changed: (NetworkSnapshot) ->
         else context.registerReceiver(legacyReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
         latest = snapshot()
         changed(latest)
+    }
+
+    fun resample() {
+        if (!registered) return
+        val previous = current
+        val sample = snapshot()
+        // During Doze activeNetwork can be hidden until the unblock callback.
+        // Keep its identity so we still accept that callback on the same route.
+        if (Build.VERSION.SDK_INT >= 24 && previous != null && current == null) {
+            current = previous
+            return
+        }
+        latest = sample
+        if (previous != current) blocked = false
+        changed(latest.copy(available = latest.available && !blocked))
     }
 
     fun stop() {

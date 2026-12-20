@@ -1,6 +1,7 @@
 package com.amurcanov.tgwsproxy
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.amurcanov.tgwsproxy.ui.summary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -16,6 +17,27 @@ import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
 class ConnectionCheckTest {
+    @Test
+    fun summaryRequiresOneTelegramReplyAndDistinguishesTestServers() {
+        val timeout = ConnectionCheckRouteResult(
+            UpstreamRoute.DIRECT_WS, ConnectionCheckOutcome.TIMEOUT, ConnectionCheckStage.TCP, 5000
+        )
+        val reply = ConnectionCheckRouteResult(
+            UpstreamRoute.CF_HTTP, ConnectionCheckOutcome.PASSED, ConnectionCheckStage.TELEGRAM, 263
+        )
+        val result = ConnectionCheckResult(
+            ConnectionCheckLocal.READY,
+            listOf(timeout, reply, timeout.copy(route = UpstreamRoute.TELEGRAM_TCP))
+        )
+        assertEquals(R.string.connection_check_success, result.summary)
+        assertEquals(R.string.connection_check_test_success, result.copy(testDc = true).summary)
+        val partial = result.copy(routes = listOf(timeout, reply.copy(stage = ConnectionCheckStage.TLS)))
+        assertEquals(R.string.connection_check_failure, partial.summary)
+        assertEquals(R.string.connection_check_test_failure, partial.copy(testDc = true).summary)
+        assertEquals(R.string.connection_check_no_results, result.copy(routes = emptyList()).summary)
+        assertEquals(R.string.connection_check_local_no_network, result.copy(local = ConnectionCheckLocal.NO_NETWORK).summary)
+    }
+
     @Test fun reportsOnlyKnownRoutesAndRetainsTheActualStageProved() {
         val report = parseConnectionCheck(
             """{"local":"ready","routes":[

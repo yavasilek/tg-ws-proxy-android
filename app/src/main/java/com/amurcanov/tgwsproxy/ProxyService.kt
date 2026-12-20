@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -13,6 +16,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import com.amurcanov.tgwsproxy.AppLog as Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -47,6 +51,26 @@ class ProxyService : Service() {
     private var network = NetworkSnapshot(null, false, false)
     private var hasNetworkSnapshot = false
     private var networkRevision = 0
+    private val sleep = SleepInterval()
+    private var wakeJob: Job? = null
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val now = SystemClock.elapsedRealtime()
+            when (intent.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    wakeJob?.cancel()
+                    sleep.screenOff(now)
+                }
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                    if (Build.VERSION.SDK_INT >= 23 && power.isDeviceIdleMode) sleep.enterIdle(now)
+                }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    if (sleep.wake(now)) recoverAfterSleep()
+                }
+            }
+        }
+    }
+    private val power by lazy { getSystemService(Context.POWER_SERVICE) as PowerManager }
 
     // Saved intent extras for restart on kill / onTaskRemoved
     private var lastBindIp: String = "127.0.0.1"
@@ -101,6 +125,14 @@ class ProxyService : Service() {
         super.onCreate()
         createNotificationChannel()
         monitor = NetworkMonitor(this, ::onNetworkChanged).also { it.start() }
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            if (Build.VERSION.SDK_INT >= 23) addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        if (!power.isInteractive) sleep.screenOff(SystemClock.elapsedRealtime())
+        if (Build.VERSION.SDK_INT >= 23 && power.isDeviceIdleMode) sleep.enterIdle(SystemClock.elapsedRealtime())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -284,9 +316,39 @@ class ProxyService : Service() {
         }
     }
 
-    private fun onNetworkChanged(value: NetworkSnapshot) {
-        val recover = hasNetworkSnapshot && value.needsRecoveryAfter(network)
-        if (value.route != network.route || value.available != network.available) networkRevision++
+    private fun recoverAfterSleep() {
+        if (!requested || stopInProgress || !engineReady) return
+        monitor?.resample()
+        if (!network.available || recoveryPending) return
+        val token = generation
+        val revision = networkRevision
+        fun current() = requested && !stopInProgress && engineReady && !recoveryPending &&
+            token == generation && network.available && revision == networkRevision
+        wakeJob = serviceScope.launch {
+            val before = receivedBytes()
+            delay(1_500)
+            if (!current()) return@launch
+            val after = receivedBytes()
+            // A full refresh closes every Telegram socket. Preserve live transfers.
+            if (!current() || !needsWakeRefresh(before, after)) return@launch
+            Log.i(TAG, "Refreshing idle connections after screen wake")
+            updateNetwork(network, wake = true)
+        }
+    }
+
+    private suspend fun receivedBytes(): Long? = withContext(Dispatchers.IO) {
+        try {
+            NativeProxy.getStats()?.let { extractStat(it, "down_bytes=").toLongOrNull() }
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun onNetworkChanged(value: NetworkSnapshot) = updateNetwork(value, wake = false)
+
+    private fun updateNetwork(value: NetworkSnapshot, wake: Boolean) {
+        val recover = wake || (hasNetworkSnapshot && value.needsRecoveryAfter(network))
+        if (wake || value.route != network.route || value.available != network.available) networkRevision++
         hasNetworkSnapshot = true
         network = value
         if (!requested || stopInProgress) return
@@ -305,7 +367,7 @@ class ProxyService : Service() {
             val token = generation
             val routeRevision = networkRevision
             networkJob = serviceScope.launch {
-                delay(1_200L)
+                if (!wake) delay(1_200L)
                 fun stillCurrent() = requested && !stopInProgress && token == generation &&
                     network.available && networkRevision == routeRevision
                 // A route change during engine startup still needs to refresh the resulting pools.
@@ -588,6 +650,7 @@ class ProxyService : Service() {
         requested = false
         generation++
         monitor?.stop()
+        unregisterReceiver(screenReceiver)
         networkJob?.cancel()
         statsJob?.cancel()
         statsJob = null

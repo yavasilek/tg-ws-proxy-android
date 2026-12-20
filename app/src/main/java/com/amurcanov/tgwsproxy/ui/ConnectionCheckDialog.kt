@@ -69,22 +69,30 @@ internal fun ConnectionCheckDialog(onDismiss: () -> Unit) {
                     Text(stringResource(R.string.connection_check_running))
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 } else {
-                    Text(stringResource(completed.local.message))
+                    Text(
+                        stringResource(completed.summary),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (completed.local == ConnectionCheckLocal.READY && completed.routes.isNotEmpty()) {
+                        Text(when {
+                            completed.testDc -> stringResource(R.string.connection_check_test_hint)
+                            completed.telegramAnswered -> stringResource(
+                                R.string.connection_check_success_hint,
+                                stringResource(R.string.apply_in_telegram)
+                            )
+                            else -> stringResource(R.string.connection_check_failure_hint)
+                        })
+                    }
                     if (completed.routes.isNotEmpty()) {
-                        Text(
-                            text = stringResource(
-                                if (completed.testDc) R.string.connection_check_scope_test
-                                else R.string.connection_check_scope,
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        completed.routes.forEach { route ->
-                            HorizontalDivider()
-                            ConnectionCheckRouteRow(route)
+                        var expanded by remember(completed) { mutableStateOf(false) }
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(stringResource(
+                                if (expanded) R.string.connection_check_hide
+                                else R.string.connection_check_details
+                            ))
                         }
-                    } else if (completed.local == ConnectionCheckLocal.READY) {
-                        Text(stringResource(R.string.connection_check_no_results))
+                        if (expanded) ConnectionCheckDetails(completed)
                     }
                 }
             }
@@ -100,6 +108,38 @@ internal fun ConnectionCheckDialog(onDismiss: () -> Unit) {
             }
         }
     )
+}
+
+private val ConnectionCheckResult.telegramAnswered: Boolean
+    get() = routes.any {
+        it.outcome == ConnectionCheckOutcome.PASSED && it.stage == ConnectionCheckStage.TELEGRAM
+    }
+
+internal val ConnectionCheckResult.summary: Int
+    get() = when {
+        local != ConnectionCheckLocal.READY -> local.message
+        routes.isEmpty() -> R.string.connection_check_no_results
+        testDc && telegramAnswered -> R.string.connection_check_test_success
+        testDc -> R.string.connection_check_test_failure
+        telegramAnswered -> R.string.connection_check_success
+        else -> R.string.connection_check_failure
+    }
+
+@Composable
+private fun ConnectionCheckDetails(completed: ConnectionCheckResult) {
+    Text(stringResource(completed.local.message))
+    Text(
+        text = stringResource(
+            if (completed.testDc) R.string.connection_check_scope_test
+            else R.string.connection_check_scope,
+        ),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    completed.routes.forEach { route ->
+        HorizontalDivider()
+        ConnectionCheckRouteRow(route)
+    }
 }
 
 @Composable

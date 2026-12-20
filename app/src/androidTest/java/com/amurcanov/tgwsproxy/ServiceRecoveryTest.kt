@@ -138,6 +138,57 @@ class ServiceRecoveryTest {
         assertFalse(offline.needsRecoveryAfter(wifi))
     }
 
+    @Test fun preserveConnectionsWhenTelegramRespondsDuringWake() {
+        assertFalse(needsWakeRefresh(100, 101))
+        assertTrue(needsWakeRefresh(100, 100))
+        assertTrue(needsWakeRefresh(null, null))
+    }
+
+    @Test fun wakeOnlyOnceAfterLongSleepOrDoze() {
+        val sleep = SleepInterval()
+        assertFalse(sleep.wake(0))
+        sleep.screenOff(100)
+        assertFalse(sleep.wake(60_099))
+        sleep.screenOff(70_000)
+        sleep.screenOff(80_000)
+        assertTrue(sleep.wake(130_000))
+        assertFalse(sleep.wake(130_001))
+        sleep.enterIdle(140_000)
+        assertTrue(sleep.wake(140_100))
+        sleep.screenOff(141_000)
+        assertFalse(sleep.wake(141_001))
+    }
+
+    @Test fun longScreenOffRefreshesSameNetworkWithoutOpeningActivity() {
+        assumeTrue(Build.HARDWARE in setOf("ranchu", "goldfish"))
+        val power = context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val port = ServerSocket(0).use { it.localPort }
+        shell("input keyevent KEYCODE_WAKEUP")
+        await { power.isInteractive }
+        command(ProxyService.ACTION_START, port)
+        await { ProxyService.isVerifiedRunning.value }
+        val route = cm.activeNetwork
+        try {
+            shell("input keyevent KEYCODE_SLEEP")
+            await { !power.isInteractive }
+            SystemClock.sleep(62_000)
+            assertEquals(route, cm.activeNetwork)
+            Socket("127.0.0.1", port).use { client ->
+                client.soTimeout = 6_000
+                await { NativeProxy.getStats().orEmpty().contains("active=1 ") }
+                shell("input keyevent KEYCODE_WAKEUP")
+                assertEquals(-1, client.getInputStream().read())
+            }
+            await { ProxyService.isVerifiedRunning.value }
+            assertEquals(route, cm.activeNetwork)
+            Socket("127.0.0.1", port).use { assertTrue(it.isConnected) }
+        } finally {
+            shell("input keyevent KEYCODE_WAKEUP")
+            shell("wm dismiss-keyguard")
+        }
+    }
+
     @Test fun idleServiceDoesNotKeepCpuAwake() {
         val port = ServerSocket(0).use { it.localPort }
         command(ProxyService.ACTION_START, port)
