@@ -20,7 +20,8 @@ internal class SleepInterval {
     fun wake(now: Long): Boolean {
         val start = offAt ?: return false
         offAt = null
-        val recover = idle || now - start >= 60_000L
+        // SCREEN_OFF can arrive well after the lock button. Match the traffic wake lease.
+        val recover = idle || now - start >= 30_000L
         idle = false
         return recover
     }
