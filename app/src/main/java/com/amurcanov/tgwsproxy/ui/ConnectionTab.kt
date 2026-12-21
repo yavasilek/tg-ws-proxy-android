@@ -229,6 +229,7 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    BackgroundSetup(isRunning)
                     Box(
                         modifier = Modifier
                             .size(180.dp)

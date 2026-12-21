@@ -52,6 +52,7 @@ class ProxyService : Service() {
     private var hasNetworkSnapshot = false
     private var networkRevision = 0
     private val sleep = SleepInterval()
+    private var nextWatchRecovery = 0L
     private var wakeJob: Job? = null
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -65,7 +66,7 @@ class ProxyService : Service() {
                     if (Build.VERSION.SDK_INT >= 23 && power.isDeviceIdleMode) sleep.enterIdle(now)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    if (sleep.wake(now)) recoverAfterSleep()
+                    if (sleep.wake(now)) checkIdleConnections("screen wake")
                 }
             }
         }
@@ -282,6 +283,8 @@ class ProxyService : Service() {
             var active = 0
             var holdCpu = false
             val lease = TrafficWakeLease()
+            val watch = TrafficWatch()
+            var due = SystemClock.uptimeMillis()
             while (isActive && requested && token == generation) {
                 try {
                     if (engineReady) {
@@ -296,9 +299,25 @@ class ProxyService : Service() {
                                     extractStat(raw, "upstream_at_ms="),
                                 )
                             }
+                            val now = SystemClock.uptimeMillis()
+                            val late = now - due
+                            val connected = observeRoute && observedNetwork == networkRevision &&
+                                !recoveryPending && active > 0
+                            val sent = extractStat(raw, "up_bytes=").toLongOrNull()
+                            val received = extractStat(raw, "down_bytes=").toLongOrNull()
+                            val stalled = watch.stalled(now, connected && sent != null && received != null,
+                                sent ?: 0, received ?: 0)
+                            if (late >= 15_000) {
+                                BackgroundAccess.lastDelayMs = late
+                                Log.w(TAG, "Service poll delayed by ${late}ms, active=$active")
+                            }
+                            if (connected && (late >= 15_000 || stalled) && now >= nextWatchRecovery &&
+                                wakeJob?.isActive != true && power.isInteractive) {
+                                nextWatchRecovery = now + 90_000
+                                checkIdleConnections(if (stalled) "unanswered traffic" else "delayed service poll")
+                            }
                             holdCpu = lease.update(SystemClock.elapsedRealtime(), network.available && !recoveryPending, active,
-                                extractStat(raw, "up_bytes=").toLongOrNull() ?: 0L,
-                                extractStat(raw, "down_bytes=").toLongOrNull() ?: 0L)
+                                sent ?: 0L, received ?: 0L)
                             if (holdCpu) acquireWakeLock() else releaseWakeLock()
                             val total = parseHumanBytes(extractStat(raw, "up=")) + parseHumanBytes(extractStat(raw, "down="))
                             val routeUsedPort80 = _lastUpstreamRoute.value?.route?.cloudflarePort80 == true
@@ -311,12 +330,14 @@ class ProxyService : Service() {
                     releaseWakeLock()
                     Log.w(TAG, "Stats update failed", e)
                 }
-                delay(if (!network.available) 30_000L else if (!holdCpu) 15_000L else STATS_UPDATE_MS)
+                val interval = if (!network.available) 30_000L else if (!holdCpu) 15_000L else STATS_UPDATE_MS
+                due = SystemClock.uptimeMillis() + interval
+                delay(interval)
             }
         }
     }
 
-    private fun recoverAfterSleep() {
+    private fun checkIdleConnections(reason: String) {
         if (!requested || stopInProgress || !engineReady) return
         monitor?.resample()
         if (!network.available || recoveryPending) return
@@ -331,7 +352,8 @@ class ProxyService : Service() {
             val after = receivedBytes()
             // A full refresh closes every Telegram socket. Preserve live transfers.
             if (!current() || !needsWakeRefresh(before, after)) return@launch
-            Log.i(TAG, "Refreshing idle connections after screen wake")
+            if (reason != "screen wake" && (before == null || after == null)) return@launch
+            Log.i(TAG, "Refreshing idle connections after $reason")
             updateNetwork(network, wake = true)
         }
     }

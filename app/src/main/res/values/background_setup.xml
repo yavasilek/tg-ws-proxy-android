@@ -1,0 +1,17 @@
+<resources>
+    <string name="bg_title">Background operation</string>
+    <string name="bg_check">Check background settings</string>
+    <string name="bg_allowed">Android battery optimization is off for this app.</string>
+    <string name="bg_reason">Battery optimization can interrupt Telegram when you leave the proxy. Allow background activity in the system prompt. This can increase battery use.</string>
+    <string name="bg_allow">Request unrestricted use</string>
+    <string name="bg_restricted">Android restricts background activity. Open Battery and choose Unrestricted.</string>
+    <string name="bg_details">App settings</string>
+    <string name="bg_data">Data Saver is limiting this app. Allow unrestricted mobile data.</string>
+    <string name="bg_mobile">Mobile data</string>
+    <string name="bg_oem">HONOR and Huawei · manual check</string>
+    <string name="bg_steps">Search Settings for App launch. Find Telegram WS Proxy, turn off automatic management and enable all three options, including Run in background. Android cannot verify these switches.</string>
+    <string name="bg_launch">Open settings</string>
+    <string name="bg_test">Return here to refresh Android checks. Then use Telegram for five minutes without opening the proxy.</string>
+    <string name="bg_close">Close</string>
+    <string name="bg_missing">Open Android settings manually.</string>
+</resources>

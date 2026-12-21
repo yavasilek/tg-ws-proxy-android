@@ -79,6 +79,16 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
     private var openUpdate by mutableStateOf(false)
 
+    override fun onStart() {
+        super.onStart()
+        AppLog.i("Activity", "Proxy UI visible, ${BackgroundAccess.read(this)}")
+    }
+
+    override fun onStop() {
+        AppLog.i("Activity", "Proxy UI hidden")
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (intent.action == ACTION_OPEN_APP_UPDATE) openUpdate = true

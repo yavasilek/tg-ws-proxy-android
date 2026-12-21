@@ -10,8 +10,8 @@ android {
     defaultConfig {
         applicationId = "com.yavasilek.tgwsproxy"
         targetSdk = 35
-        versionCode = 146
-        versionName = "1.3.16"
+        versionCode = 147
+        versionName = "1.3.17"
         buildConfigField("String", "UPSTREAM_VERSION", "\"1.12.0\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

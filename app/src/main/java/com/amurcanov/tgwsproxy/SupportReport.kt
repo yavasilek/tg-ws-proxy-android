@@ -56,6 +56,7 @@ object SupportReport {
                 "Device: ${Build.MANUFACTURER} ${Build.MODEL}\nABI: ${Build.SUPPORTED_ABIS.joinToString()}\n" +
                 "State: ${ProxyService.connectionState.value}\nNetwork: ${network(context)}\n" +
                 "Power saver: ${power.isPowerSaveMode}, screenOn=${power.isInteractive}\n" +
+                "Background: ${BackgroundAccess.read(context)}, lastPollDelayMs=${BackgroundAccess.lastDelayMs}\n" +
                 "${ProcessExitDiagnostics.reportLine(context, reportTime)}\n" +
                 "$settings\nStats: ${stats ?: "unavailable"}",
                 // No SSID, network handle, serial, Android ID, fingerprint or custom domain values.

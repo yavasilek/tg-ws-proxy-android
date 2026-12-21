@@ -1,0 +1,17 @@
+<resources>
+    <string name="bg_title">Работа в фоне</string>
+    <string name="bg_check">Проверить работу в фоне</string>
+    <string name="bg_allowed">Android не ограничивает расход батареи для приложения.</string>
+    <string name="bg_reason">Экономия заряда может прервать связь с Telegram, когда вы сворачиваете прокси. Разрешите работу без ограничений в системном окне. Расход батареи может вырасти.</string>
+    <string name="bg_allow">Разрешить работу в фоне</string>
+    <string name="bg_restricted">Android ограничивает фоновую работу. В разделе «Батарея» выберите «Без ограничений».</string>
+    <string name="bg_details">Настройки приложения</string>
+    <string name="bg_data">Экономия трафика ограничивает приложение. Разрешите передачу данных без ограничений.</string>
+    <string name="bg_mobile">Мобильный интернет</string>
+    <string name="bg_oem">HONOR и Huawei · ручная проверка</string>
+    <string name="bg_steps">В поиске настроек найдите «Запуск приложений». Для Telegram WS Proxy отключите автоматическое управление и включите все три переключателя, включая «Работа в фоновом режиме». Приложение не видит эти переключатели.</string>
+    <string name="bg_launch">Открыть настройки</string>
+    <string name="bg_test">При возврате сюда настройки Android проверятся снова. Затем попробуйте пять минут пользоваться Telegram, не открывая прокси.</string>
+    <string name="bg_close">Закрыть</string>
+    <string name="bg_missing">Откройте настройки Android вручную.</string>
+</resources>
