@@ -34,7 +34,10 @@ const MAX_FRAME_PAYLOAD: u64 = 16 * 1024 * 1024;
 
 // TLS roots and signature validation match upstream's certifi SSL contexts.
 #[derive(Debug)]
-struct FrontingVerifier(Arc<rustls::client::WebPkiServerVerifier>, ServerName<'static>);
+struct FrontingVerifier(
+    Arc<rustls::client::WebPkiServerVerifier>,
+    ServerName<'static>,
+);
 impl ServerCertVerifier for FrontingVerifier {
     fn verify_server_cert(
         &self,
@@ -225,8 +228,12 @@ impl RawWebSocket {
     }
 
     pub async fn transport_stale(&self) -> bool {
-        if self.is_closed() { return true; }
-        let Ok(mut reader) = self.reader.try_lock() else { return false; };
+        if self.is_closed() {
+            return true;
+        }
+        let Ok(mut reader) = self.reader.try_lock() else {
+            return false;
+        };
         // Poll once without consuming buffered bytes or waiting for traffic.
         let stale = std::future::poll_fn(|cx| {
             let result = match &mut *reader {
@@ -238,8 +245,11 @@ impl RawWebSocket {
                 std::task::Poll::Ready(Err(_)) => true,
                 std::task::Poll::Pending => false,
             })
-        }).await;
-        if stale { self.closed.store(true, Ordering::Relaxed); }
+        })
+        .await;
+        if stale {
+            self.closed.store(true, Ordering::Relaxed);
+        }
         stale
     }
 
@@ -617,7 +627,6 @@ pub fn ws_handshake_timeout(total: Duration) -> Duration {
     }
 }
 
-
 // Типизированный handshake: возвращает готовый RawWebSocket без type-erasure.
 async fn handshake_tls(
     read_half: tokio::io::ReadHalf<TlsStream<TcpStream>>,
@@ -790,7 +799,10 @@ pub(crate) async fn ws_connect_detailed(
     let port = if secure { 443 } else { 80 };
     let at_stage = |stage, cause| WsConnectError { port, stage, cause };
     if dial_addr.is_empty() {
-        return Err(at_stage("TCP", WsError::Other("empty dial address".to_string())));
+        return Err(at_stage(
+            "TCP",
+            WsError::Other("empty dial address".to_string()),
+        ));
     }
     let path = if path.is_empty() { WS_PATH } else { path };
     let deadline = Instant::now() + timeout;
@@ -811,8 +823,10 @@ pub(crate) async fn ws_connect_detailed(
             .map_err(|e| at_stage("WebSocket", e));
     }
 
-    let parse_name = |host: &str| ServerName::try_from(host.to_owned())
-        .map_err(|_| at_stage("TLS", WsError::Other("invalid TLS host".into())));
+    let parse_name = |host: &str| {
+        ServerName::try_from(host.to_owned())
+            .map_err(|_| at_stage("TLS", WsError::Other("invalid TLS host".into())))
+    };
     let sni_server = parse_name(sni.unwrap_or(domain))?;
     let cfg = if sni.is_some() {
         // Never share sessions between different targets using the same SNI.
@@ -823,13 +837,10 @@ pub(crate) async fn ws_connect_detailed(
     let connector = TlsConnector::from(cfg);
 
     let tls_deadline = deadline.min(Instant::now() + ws_handshake_timeout(timeout));
-    let tls_conn = timeout_at(
-        tls_deadline,
-        connector.connect(sni_server, raw_conn),
-    )
-    .await
-    .map_err(|_| at_stage("TLS", WsError::Timeout))?
-    .map_err(|e| at_stage("TLS", e.into()))?;
+    let tls_conn = timeout_at(tls_deadline, connector.connect(sni_server, raw_conn))
+        .await
+        .map_err(|_| at_stage("TLS", WsError::Timeout))?
+        .map_err(|e| at_stage("TLS", e.into()))?;
 
     let (read_half, write_half) = tokio::io::split(tls_conn);
     handshake_tls(read_half, write_half, domain, path, deadline, transport)
@@ -960,17 +971,23 @@ pub async fn connect_fronted(ip: &str, domain: &str, path: &str) -> Option<RawWe
 #[cfg(test)]
 pub(crate) async fn test_socket() -> (RawWebSocket, TcpStream) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
     let (socket, _) = listener.accept().await.unwrap();
     let transport = socket2::SockRef::from(&socket).try_clone().unwrap();
     let (reader, writer) = tokio::io::split(socket);
-    (RawWebSocket {
-        transport,
-        reader: tokio::sync::Mutex::new(WsReader::Plain(BufReader::new(reader))),
-        writer: tokio::sync::Mutex::new(WsWriter::Plain(writer)),
-        frag: tokio::sync::Mutex::new(Vec::new()),
-        closed: AtomicBool::new(false), secure: false,
-    }, peer)
+    (
+        RawWebSocket {
+            transport,
+            reader: tokio::sync::Mutex::new(WsReader::Plain(BufReader::new(reader))),
+            writer: tokio::sync::Mutex::new(WsWriter::Plain(writer)),
+            frag: tokio::sync::Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            secure: false,
+        },
+        peer,
+    )
 }
 
 // Disposable localhost certificate shared with connection checks. Test builds only.
@@ -991,17 +1008,27 @@ mod tls_regression_tests {
         let (client, mut peer) = tokio::io::duplex(1024);
         let (read, mut write) = tokio::io::split(client);
         let mut reader = BufReader::new(read);
-        peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n").await.unwrap();
+        peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\n")
+            .await
+            .unwrap();
         let result = upgrade_websocket(
-            &mut reader, &mut write, "relay.example", "/apiws",
+            &mut reader,
+            &mut write,
+            "relay.example",
+            "/apiws",
             Instant::now() + Duration::from_millis(50),
-        ).await;
+        )
+        .await;
         assert!(matches!(result, Err(WsError::Timeout)));
     }
 
     #[tokio::test]
     async fn completed_websocket_rejections_are_not_timeouts() {
-        for (status, reason) in [(403, "Forbidden"), (429, "Too Many Requests"), (503, "Unavailable")] {
+        for (status, reason) in [
+            (403, "Forbidden"),
+            (429, "Too Many Requests"),
+            (503, "Unavailable"),
+        ] {
             let (client, mut peer) = tokio::io::duplex(1024);
             let (read, mut write) = tokio::io::split(client);
             let mut reader = BufReader::new(read);
@@ -1072,7 +1099,9 @@ mod tls_regression_tests {
     async fn close_releases_the_socket_even_when_a_writer_holds_the_lock() {
         let (ws, mut peer) = test_socket().await;
         let _held = ws.writer.lock().await;
-        tokio::time::timeout(Duration::from_secs(3), ws.close()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), ws.close())
+            .await
+            .unwrap();
         let mut byte = [0];
         assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
     }
@@ -1081,14 +1110,19 @@ mod tls_regression_tests {
     async fn peer_close_and_repeated_close_release_transport_without_extra_frames() {
         let (ws, mut peer) = test_socket().await;
         let payload = [b"\x03\xe8".as_slice(), b"private peer message"].concat();
-        peer.write_all(&build_frame(OP_CLOSE, &payload, false)).await.unwrap();
+        peer.write_all(&build_frame(OP_CLOSE, &payload, false))
+            .await
+            .unwrap();
         let closed = ws.recv().await.unwrap_err();
         assert!(matches!(closed, WsError::PeerClosed(Some(1000))));
         assert_eq!(closed.compact(), "ws_close code=1000");
         ws.close().await;
         ws.close().await;
         let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut response)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(response.len(), 8); // One masked CLOSE with its two-byte status.
         assert_eq!(response[0], 0x88);
     }
@@ -1117,32 +1151,48 @@ mod tls_regression_tests {
     #[tokio::test]
     async fn stale_probe_detects_eof_and_preserves_buffered_frames() {
         let (ws, mut peer) = test_socket().await;
-        peer.write_all(&build_frame(OP_BINARY, b"kept", false)).await.unwrap();
+        peer.write_all(&build_frame(OP_BINARY, b"kept", false))
+            .await
+            .unwrap();
         assert!(!ws.transport_stale().await);
         assert_eq!(ws.recv().await.unwrap(), b"kept");
         drop(peer);
         tokio::time::timeout(Duration::from_secs(1), async {
-            while !ws.transport_stale().await { tokio::task::yield_now().await; }
-        }).await.unwrap();
+            while !ws.transport_stale().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         ws.close().await;
     }
     #[test]
     fn fronting_validates_the_target_even_when_the_certificate_matches_the_sni() {
-        let cert = CertificateDer::from(base64::engine::general_purpose::STANDARD.decode(LOCALHOST_CERT).unwrap());
+        let cert = CertificateDer::from(
+            base64::engine::general_purpose::STANDARD
+                .decode(LOCALHOST_CERT)
+                .unwrap(),
+        );
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.clone()).unwrap();
-        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
         let localhost = ServerName::try_from("localhost").unwrap();
         let relay = ServerName::try_from("relay.example").unwrap();
         let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
         FrontingVerifier(verifier.clone(), localhost.clone())
-            .verify_server_cert(&cert, &[], &relay, &[], now).unwrap();
-        let result = FrontingVerifier(verifier, relay)
-            .verify_server_cert(&cert, &[], &localhost, &[], now);
-        assert!(matches!(result, Err(rustls::Error::InvalidCertificate(
-            rustls::CertificateError::NotValidForNameContext { .. } |
-            rustls::CertificateError::NotValidForName
-        ))));
+            .verify_server_cert(&cert, &[], &relay, &[], now)
+            .unwrap();
+        let result =
+            FrontingVerifier(verifier, relay).verify_server_cert(&cert, &[], &localhost, &[], now);
+        assert!(matches!(
+            result,
+            Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForNameContext { .. }
+                    | rustls::CertificateError::NotValidForName
+            ))
+        ));
     }
 
     #[test]

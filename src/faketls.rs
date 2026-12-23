@@ -25,7 +25,9 @@ const REPLAY_CACHE_SIZE: usize = 65536;
 
 // Process-wide, so stopping and restarting the proxy does not admit a replay.
 static REPLAY_CACHE: once_cell::sync::Lazy<parking_lot::Mutex<ReplayCache>> =
-    once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(ReplayCache::new(REPLAY_WINDOW, REPLAY_CACHE_SIZE)));
+    once_cell::sync::Lazy::new(|| {
+        parking_lot::Mutex::new(ReplayCache::new(REPLAY_WINDOW, REPLAY_CACHE_SIZE))
+    });
 
 struct ReplayCache {
     window: Duration,
@@ -37,7 +39,12 @@ struct ReplayCache {
 impl ReplayCache {
     fn new(window: Duration, capacity: usize) -> Self {
         assert!(capacity > 0);
-        Self { window, capacity, expiry: HashMap::new(), order: VecDeque::new() }
+        Self {
+            window,
+            capacity,
+            expiry: HashMap::new(),
+            order: VecDeque::new(),
+        }
     }
 
     fn first_seen_at(&mut self, random: [u8; 32], now: Instant) -> bool {
@@ -46,7 +53,9 @@ impl ReplayCache {
             self.expiry.remove(&key);
         }
         // Check before eviction: a repeated key in a full cache is still a replay.
-        if self.expiry.contains_key(&random) { return false; }
+        if self.expiry.contains_key(&random) {
+            return false;
+        }
         if self.expiry.len() >= self.capacity {
             let (key, _) = self.order.pop_front().unwrap();
             self.expiry.remove(&key);
@@ -486,10 +495,16 @@ impl AsyncWrite for TlsRecordWriter {
     }
 }
 
-fn verify_fresh_client_hello(data: &[u8], secret: &[u8]) -> Result<([u8; 32], Vec<u8>, i64), &'static str> {
+fn verify_fresh_client_hello(
+    data: &[u8],
+    secret: &[u8],
+) -> Result<([u8; 32], Vec<u8>, i64), &'static str> {
     let verified = verify_client_hello(data, secret).ok_or("verify failed")?;
     // Only authenticated hellos can occupy the cache; random probes cannot evict it.
-    if !REPLAY_CACHE.lock().first_seen_at(verified.0, Instant::now()) {
+    if !REPLAY_CACHE
+        .lock()
+        .first_seen_at(verified.0, Instant::now())
+    {
         return Err("hello replayed");
     }
     Ok(verified)
@@ -628,16 +643,27 @@ mod regression_tests {
         let mut hello = vec![0u8; 64];
         rand::thread_rng().fill_bytes(&mut hello[48..]);
         hello[..6].copy_from_slice(&[0x16, 3, 1, 0, 59, 1]);
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
         let mut mac = HmacSha256::new_from_slice(&secret).unwrap();
         mac.update(&hello);
         let mut random: [u8; 32] = mac.finalize().into_bytes().into();
-        for (byte, time) in random[28..].iter_mut().zip(timestamp.to_le_bytes()) { *byte ^= time; }
+        for (byte, time) in random[28..].iter_mut().zip(timestamp.to_le_bytes()) {
+            *byte ^= time;
+        }
         hello[11..43].copy_from_slice(&random);
         assert!(verify_client_hello(&hello, &secret).is_some());
-        assert_eq!(verify_fresh_client_hello(&hello, &[18; 16]), Err("verify failed"));
+        assert_eq!(
+            verify_fresh_client_hello(&hello, &[18; 16]),
+            Err("verify failed")
+        );
         assert!(verify_fresh_client_hello(&hello, &secret).is_ok());
-        assert_eq!(verify_fresh_client_hello(&hello, &secret), Err("hello replayed"));
+        assert_eq!(
+            verify_fresh_client_hello(&hello, &secret),
+            Err("hello replayed")
+        );
     }
     #[test]
     fn server_hello_mirrors_hybrid_and_authenticates_all_records() {

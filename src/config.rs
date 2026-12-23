@@ -109,7 +109,6 @@ pub static FAKE_TLS_DOMAIN: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(Stri
 pub static CFPROXY_429: Lazy<RwLock<HashMap<String, Cfproxy429State>>> =
     Lazy::new(|| RwLock::new(HashMap::new()));
 
-
 // MTProto proxy secret
 pub static PROXY_SECRET: Lazy<RwLock<String>> =
     Lazy::new(|| RwLock::new("00000000000000000000000000000000".to_string()));
@@ -292,18 +291,32 @@ impl UpstreamRoute {
 #[test]
 fn upstream_route_observation_is_replaced_and_cleared_with_run_stats() {
     let stats = Stats::default();
-    assert!(stats.summary().ends_with("upstream_route=none upstream_at_ms=0"));
+    assert!(stats
+        .summary()
+        .ends_with("upstream_route=none upstream_at_ms=0"));
 
     stats.record_upstream_route(UpstreamRoute::WorkerHttp);
     let first = stats.summary();
     assert!(first.contains("cf_port80=1 upstream_route=worker_http upstream_at_ms="));
-    assert!(first.split("upstream_at_ms=").last().unwrap().parse::<u64>().unwrap() > 0);
+    assert!(
+        first
+            .split("upstream_at_ms=")
+            .last()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
 
     stats.record_upstream_route(UpstreamRoute::DirectWebSocket);
-    assert!(stats.summary().contains("cf_port80=0 upstream_route=direct_ws upstream_at_ms="));
+    assert!(stats
+        .summary()
+        .contains("cf_port80=0 upstream_route=direct_ws upstream_at_ms="));
 
     stats.reset();
-    assert!(stats.summary().ends_with("upstream_route=none upstream_at_ms=0"));
+    assert!(stats
+        .summary()
+        .ends_with("upstream_route=none upstream_at_ms=0"));
 }
 
 #[derive(Default)]
@@ -549,7 +562,8 @@ fn emit(prefix: &str, msg: &str) {
     let line = format!("{}{}", prefix, censor_domains(msg));
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_millis() as u64;
+        .unwrap_or_default()
+        .as_millis() as u64;
     NATIVE_LOGS.lock().push(timestamp, &line);
     #[cfg(not(target_os = "android"))]
     eprintln!("{line}");
@@ -572,16 +586,26 @@ impl NativeLogBuffer {
             self.entries.pop_front();
             self.dropped += 1;
         }
-        self.entries.push_back((timestamp, line.chars().take(2048).collect()));
+        self.entries
+            .push_back((timestamp, line.chars().take(2048).collect()));
     }
     fn drain(&mut self) -> String {
         let mut entries: Vec<_> = self.entries.drain(..).collect();
         if self.dropped > 0 {
-            entries.push((0, format!("[WARN] Native log buffer overflow: {} older entries dropped", self.dropped)));
+            entries.push((
+                0,
+                format!(
+                    "[WARN] Native log buffer overflow: {} older entries dropped",
+                    self.dropped
+                ),
+            ));
             self.dropped = 0;
         }
-        if entries.is_empty() { String::new() }
-        else { serde_json::to_string(&entries).unwrap_or_default() }
+        if entries.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&entries).unwrap_or_default()
+        }
     }
 }
 
@@ -609,11 +633,17 @@ mod log_buffer_tests {
     #[test]
     fn bounded_log_transport_preserves_order_reports_loss_and_drains_once() {
         let mut buffer = NativeLogBuffer::default();
-        for i in 0..600 { buffer.push(i, &format!("line-{i}")); }
+        for i in 0..600 {
+            buffer.push(i, &format!("line-{i}"));
+        }
         let entries: Vec<(u64, String)> = serde_json::from_str(&buffer.drain()).unwrap();
         assert_eq!(entries.len(), 513);
         assert_eq!(entries[0], (88, "line-88".into()));
-        assert!(entries.last().unwrap().1.contains("88 older entries dropped"));
+        assert!(entries
+            .last()
+            .unwrap()
+            .1
+            .contains("88 older entries dropped"));
         assert!(buffer.drain().is_empty());
         buffer.push(1, &"я".repeat(5000));
         let entries: Vec<(u64, String)> = serde_json::from_str(&buffer.drain()).unwrap();

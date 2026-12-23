@@ -224,7 +224,11 @@ fn diagnostic_targets(pools: &ProxyPools, test_dc: bool) -> Vec<CheckTarget> {
     if !addr.is_empty() {
         if let Some(domain) = CF_WORKER_DOMAINS.read().first().cloned() {
             let secure = pools.worker_probe_uses_tls();
-            let route = if secure { UpstreamRoute::WorkerTls } else { UpstreamRoute::WorkerHttp };
+            let route = if secure {
+                UpstreamRoute::WorkerTls
+            } else {
+                UpstreamRoute::WorkerHttp
+            };
             targets.push(CheckTarget::Ws {
                 route,
                 dial_addr: domain.clone(),
@@ -242,8 +246,12 @@ fn diagnostic_targets(pools: &ProxyPools, test_dc: bool) -> Vec<CheckTarget> {
 /// and -2 means another check is still running.
 #[unsafe(no_mangle)]
 pub extern "C" fn BeginConnectionCheck(probe_network: c_int) -> i64 {
-    let Some(state) = state_cell().try_lock() else { return -1 };
-    let Some(state) = state.as_ref() else { return 0 };
+    let Some(state) = state_cell().try_lock() else {
+        return -1;
+    };
+    let Some(state) = state.as_ref() else {
+        return 0;
+    };
     if state.handle.is_finished() || state.cancel_tasks.is_cancelled() {
         return 0;
     }
@@ -256,13 +264,20 @@ pub extern "C" fn BeginConnectionCheck(probe_network: c_int) -> i64 {
         return -1;
     }
     let mut slot = CONNECTION_CHECK.lock();
-    if slot.as_ref().is_some_and(|check| !check.token.is_cancelled() && check.result.lock().is_none()) {
+    if slot
+        .as_ref()
+        .is_some_and(|check| !check.token.is_cancelled() && check.result.lock().is_none())
+    {
         return -2;
     }
     let id = CONNECTION_CHECK_ID.fetch_add(1, Ordering::Relaxed);
     let token = network.cancel.child_token();
     let test_dc = FORCE_TEST_DC.load(Ordering::Relaxed);
-    let targets = if probe_network != 0 { diagnostic_targets(&network.pools, test_dc) } else { Vec::new() };
+    let targets = if probe_network != 0 {
+        diagnostic_targets(&network.pools, test_dc)
+    } else {
+        Vec::new()
+    };
     let result = Arc::new(Mutex::new(None));
     let task_result = result.clone();
     let task_token = token.clone();
@@ -277,7 +292,12 @@ pub extern "C" fn BeginConnectionCheck(probe_network: c_int) -> i64 {
             Err(_) => serde_json::json!({ "local": "unavailable" }),
         });
     });
-    *slot = Some(ActiveConnectionCheck { id, token, accepting: state.accepting.clone(), result });
+    *slot = Some(ActiveConnectionCheck {
+        id,
+        token,
+        accepting: state.accepting.clone(),
+        result,
+    });
     id
 }
 
@@ -291,7 +311,9 @@ pub extern "C" fn ReadConnectionCheck(id: i64) -> *mut c_char {
                 check.token.cancel();
                 serde_json::json!({ "local": "changed" })
             } else {
-                let Some(result) = check.result.lock().take() else { return std::ptr::null_mut() };
+                let Some(result) = check.result.lock().take() else {
+                    return std::ptr::null_mut();
+                };
                 result
             };
             *slot = None;
@@ -299,7 +321,9 @@ pub extern "C" fn ReadConnectionCheck(id: i64) -> *mut c_char {
         }
         _ => serde_json::json!({ "local": "changed" }),
     };
-    CString::new(result.to_string()).unwrap_or_default().into_raw()
+    CString::new(result.to_string())
+        .unwrap_or_default()
+        .into_raw()
 }
 
 #[unsafe(no_mangle)]
@@ -317,8 +341,12 @@ pub extern "C" fn CancelConnectionCheck(id: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn RefreshProxyNetwork() -> c_int {
     let (refresh, cancel) = {
-        let Some(state) = state_cell().try_lock() else { return -2 };
-        let Some(state) = state.as_ref() else { return -1 };
+        let Some(state) = state_cell().try_lock() else {
+            return -2;
+        };
+        let Some(state) = state.as_ref() else {
+            return -1;
+        };
         if state.handle.is_finished() || state.cancel_tasks.is_cancelled() {
             return -1;
         }
@@ -491,7 +519,9 @@ pub extern "C" fn GetStats() -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn DrainLogs() -> *mut c_char {
-    CString::new(config::drain_logs()).unwrap_or_default().into_raw()
+    CString::new(config::drain_logs())
+        .unwrap_or_default()
+        .into_raw()
 }
 
 #[unsafe(no_mangle)]

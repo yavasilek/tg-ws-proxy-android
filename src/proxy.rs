@@ -601,7 +601,12 @@ pub struct CfWorkerPool {
 }
 
 #[cfg(test)]
-type CfTestConnector = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<(RawWebSocket, String)>> + Send>> + Send + Sync>;
+type CfTestConnector = Arc<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<(RawWebSocket, String)>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 struct CfWorkerTiming {
     max_age: f64,
@@ -611,7 +616,10 @@ struct CfWorkerTiming {
 }
 
 #[derive(Default)]
-struct CfRefillBackoff { failures: u32, retry_at: f64 }
+struct CfRefillBackoff {
+    failures: u32,
+    retry_at: f64,
+}
 impl CfRefillBackoff {
     fn failed(&mut self, now: f64, initial: f64, max: f64) -> f64 {
         self.failures = self.failures.saturating_add(1);
@@ -655,8 +663,12 @@ impl CfWorkerPool {
         fallback_dst: String,
         worker_domains: Vec<String>,
     ) -> Option<(RawWebSocket, String)> {
-        if POOL_SIZE.load(Ordering::Relaxed) <= 0 || worker_domains.is_empty()
-            || self.cancel_token.is_cancelled() { return None; }
+        if POOL_SIZE.load(Ordering::Relaxed) <= 0
+            || worker_domains.is_empty()
+            || self.cancel_token.is_cancelled()
+        {
+            return None;
+        }
         let now = now_monotonic();
         let entry = {
             let mut map = self.idle.lock().await;
@@ -706,29 +718,48 @@ impl CfWorkerPool {
         fallback_dst: String,
         worker_domains: Vec<String>,
     ) {
-        if POOL_SIZE.load(Ordering::Relaxed) <= 0 || worker_domains.is_empty()
-            || self.cancel_token.is_cancelled() { return; }
+        if POOL_SIZE.load(Ordering::Relaxed) <= 0
+            || worker_domains.is_empty()
+            || self.cancel_token.is_cancelled()
+        {
+            return;
+        }
         {
             let mut rotating = self.rotating.lock().await;
-            rotating.entry(dc).or_insert_with(|| spawn_cf_rotation(
-                self.clone(), dc, fallback_dst.clone(), worker_domains.clone()
-            ));
+            rotating.entry(dc).or_insert_with(|| {
+                spawn_cf_rotation(
+                    self.clone(),
+                    dc,
+                    fallback_dst.clone(),
+                    worker_domains.clone(),
+                )
+            });
         }
         let now = now_monotonic();
         if self.next_worker_retry(&worker_domains, now).await.is_some()
-            || self.refill_failures.lock().await.get(&dc).is_some_and(|state| now < state.retry_at)
+            || self
+                .refill_failures
+                .lock()
+                .await
+                .get(&dc)
+                .is_some_and(|state| now < state.retry_at)
         {
             return;
         }
         let mut refilling = self.refilling.lock().await;
-        refilling.entry(dc).or_insert_with(|| spawn_cf_refill(
-            self.clone(), dc, fallback_dst, worker_domains
-        ));
+        refilling
+            .entry(dc)
+            .or_insert_with(|| spawn_cf_refill(self.clone(), dc, fallback_dst, worker_domains));
     }
 
     async fn refill(self: Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
         let target = CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize);
-        let current = self.idle.lock().await.get(&dc).map_or(0, |bucket| bucket.len());
+        let current = self
+            .idle
+            .lock()
+            .await
+            .get(&dc)
+            .map_or(0, |bucket| bucket.len());
         if current < target {
             let connection = tokio::select! {
                 biased;
@@ -739,9 +770,16 @@ impl CfWorkerPool {
                 if self.cancel_token.is_cancelled() {
                     ws.close().await;
                 } else {
-                    self.idle.lock().await.entry(dc).or_default().push_back(CfWorkerEntry {
-                        ws, created: now_monotonic(), worker_domain: domain,
-                    });
+                    self.idle
+                        .lock()
+                        .await
+                        .entry(dc)
+                        .or_default()
+                        .push_back(CfWorkerEntry {
+                            ws,
+                            created: now_monotonic(),
+                            worker_domain: domain,
+                        });
                     self.refill_failures.lock().await.remove(&dc);
                     ldebug!("CF worker pool refilled DC{}: ready", dc);
                 }
@@ -750,9 +788,18 @@ impl CfWorkerPool {
                 if self.next_worker_retry(&worker_domains, now).await.is_some() {
                     self.refill_failures.lock().await.remove(&dc);
                 } else {
-                    let delay = self.refill_failures.lock().await.entry(dc).or_default()
+                    let delay = self
+                        .refill_failures
+                        .lock()
+                        .await
+                        .entry(dc)
+                        .or_default()
                         .failed(now, self.timing.backoff_initial, self.timing.backoff_max);
-                    ldebug!("CF worker pool refill failed for DC{}, retry in {:.0}s", dc, delay);
+                    ldebug!(
+                        "CF worker pool refill failed for DC{}, retry in {:.0}s",
+                        dc,
+                        delay
+                    );
                 }
             }
         }
@@ -761,7 +808,9 @@ impl CfWorkerPool {
 
     async fn rotate(self: Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
         loop {
-            if self.cancel_token.is_cancelled() || POOL_SIZE.load(Ordering::Relaxed) <= 0 { break; }
+            if self.cancel_token.is_cancelled() || POOL_SIZE.load(Ordering::Relaxed) <= 0 {
+                break;
+            }
             let now = now_monotonic();
             let mut sleep = self.timing.check_interval.as_secs_f64();
             let mut stale = Vec::new();
@@ -781,15 +830,21 @@ impl CfWorkerPool {
                 *bucket = ready;
                 bucket.len()
             };
-            for ws in stale { ws.close().await; }
-            if count < CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize) {
+            for ws in stale {
+                ws.close().await;
+            }
+            if count < CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize)
+            {
                 let now = now_monotonic();
                 if let Some(retry) = self.next_worker_retry(&worker_domains, now).await {
                     sleep = retry - now;
                 } else {
-                    self.refill_now(dc, fallback_dst.clone(), worker_domains.clone()).await;
+                    self.refill_now(dc, fallback_dst.clone(), worker_domains.clone())
+                        .await;
                     if let Some(state) = self.refill_failures.lock().await.get(&dc) {
-                        if state.retry_at > now { sleep = sleep.min(state.retry_at - now); }
+                        if state.retry_at > now {
+                            sleep = sleep.min(state.retry_at - now);
+                        }
                     }
                 }
             }
@@ -809,13 +864,18 @@ impl CfWorkerPool {
         timeout: Duration,
     ) -> Option<(RawWebSocket, String)> {
         #[cfg(test)]
-        if let Some(connect) = &self.connector { return connect().await; }
+        if let Some(connect) = &self.connector {
+            return connect().await;
+        }
         let force_plain = DISABLE_SECURE.load(Ordering::Relaxed);
         let allow_alternate = !force_plain && CF_PORT80_FALLBACK.load(Ordering::Relaxed);
         let preferred = !force_plain && self.prefer_tls.load(Ordering::Relaxed);
         let path = format!("/apiws?dst={}&dc={}", fallback_dst, dc);
         for worker_domain in self.available_domains(worker_domains).await {
-            for secure in [preferred, !preferred].into_iter().take(if allow_alternate { 2 } else { 1 }) {
+            for secure in [preferred, !preferred]
+                .into_iter()
+                .take(if allow_alternate { 2 } else { 1 })
+            {
                 let dial = connect_cf_host(&worker_domain, &path, timeout, secure).await;
                 match dial.result {
                     Ok(ws) => {
@@ -823,8 +883,13 @@ impl CfWorkerPool {
                         return Some((ws, worker_domain));
                     }
                     Err(error) => {
-                        ldebug!("CF worker DC{} port={} stage={} failed: {}",
-                            dc, error.port, error.stage, error.cause.compact());
+                        ldebug!(
+                            "CF worker DC{} port={} stage={} failed: {}",
+                            dc,
+                            error.port,
+                            error.stage,
+                            error.cause.compact()
+                        );
                         if allow_alternate && secure == preferred && dial.only_timeouts {
                             continue;
                         }
@@ -860,7 +925,8 @@ impl CfWorkerPool {
 
     async fn next_worker_retry(&self, domains: &[String], now: f64) -> Option<f64> {
         let exhausted = self.exhausted_until.lock().await;
-        domains.iter()
+        domains
+            .iter()
             .map(|domain| exhausted.get(domain).copied().unwrap_or(now))
             .min_by(f64::total_cmp)
             .filter(|&until| until > now)
@@ -868,9 +934,11 @@ impl CfWorkerPool {
 
     async fn report_failure(&self, worker_domain: &str, error: &WsError) {
         let (delay, reason, quota) = match error {
-            WsError::Handshake(error) if error.status_code == 429 => {
-                (86400.0 - now_unix_f64().rem_euclid(86400.0), "HTTP 429", true)
-            }
+            WsError::Handshake(error) if error.status_code == 429 => (
+                86400.0 - now_unix_f64().rem_euclid(86400.0),
+                "HTTP 429",
+                true,
+            ),
             WsError::Handshake(error) if error.status_code >= 500 => (60.0, "HTTP 5xx", false),
             WsError::Io(_) | WsError::Timeout => (60.0, "network failure", false),
             _ => return,
@@ -879,7 +947,10 @@ impl CfWorkerPool {
         let mut exhausted = self.exhausted_until.lock().await;
         let retry_at = now + delay;
         // A quota response can supersede a short network cooldown from another DC.
-        if exhausted.get(worker_domain).is_some_and(|&until| until > now && (!quota || until + 1.0 >= retry_at)) {
+        if exhausted
+            .get(worker_domain)
+            .is_some_and(|&until| until > now && (!quota || until + 1.0 >= retry_at))
+        {
             return;
         }
         exhausted.insert(worker_domain.to_owned(), retry_at);
@@ -922,25 +993,67 @@ impl CfWorkerPool {
     }
 
     async fn close_connections(&self, graceful: bool) {
-        let rotations: Vec<_> = self.rotating.lock().await.drain().map(|(_, task)| task).collect();
-        for task in &rotations { task.abort(); }
-        for task in rotations { let _ = task.await; }
-        let refills: Vec<_> = self.refilling.lock().await.drain().map(|(_, task)| task).collect();
-        for task in &refills { task.abort(); }
-        for task in refills { let _ = task.await; }
-        let entries: Vec<_> = self.idle.lock().await.drain().flat_map(|(_, bucket)| bucket).collect();
+        let rotations: Vec<_> = self
+            .rotating
+            .lock()
+            .await
+            .drain()
+            .map(|(_, task)| task)
+            .collect();
+        for task in &rotations {
+            task.abort();
+        }
+        for task in rotations {
+            let _ = task.await;
+        }
+        let refills: Vec<_> = self
+            .refilling
+            .lock()
+            .await
+            .drain()
+            .map(|(_, task)| task)
+            .collect();
+        for task in &refills {
+            task.abort();
+        }
+        for task in refills {
+            let _ = task.await;
+        }
+        let entries: Vec<_> = self
+            .idle
+            .lock()
+            .await
+            .drain()
+            .flat_map(|(_, bucket)| bucket)
+            .collect();
         if graceful {
-            for entry in entries { entry.ws.close().await; }
+            for entry in entries {
+                entry.ws.close().await;
+            }
         }
     }
 }
 
-fn spawn_cf_refill(pool: Arc<CfWorkerPool>, dc: i32, dst: String, domains: Vec<String>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move { pool.refill(dc, dst, domains).await; })
+fn spawn_cf_refill(
+    pool: Arc<CfWorkerPool>,
+    dc: i32,
+    dst: String,
+    domains: Vec<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        pool.refill(dc, dst, domains).await;
+    })
 }
 
-fn spawn_cf_rotation(pool: Arc<CfWorkerPool>, dc: i32, dst: String, domains: Vec<String>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move { pool.rotate(dc, dst, domains).await; })
+fn spawn_cf_rotation(
+    pool: Arc<CfWorkerPool>,
+    dc: i32,
+    dst: String,
+    domains: Vec<String>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        pool.rotate(dc, dst, domains).await;
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -967,7 +1080,9 @@ impl ProxyPools {
             h2: crate::h2media::H2Pool::new(cancel_token.child_token()),
             ws: Arc::new(WsPool::new(cancel_token.clone())),
             cf_worker: Arc::new(CfWorkerPool::with_cooldowns(cancel_token, worker_cooldowns)),
-            cf_port80: Arc::new(CfPort80Fallback::new(CF_PORT80_FALLBACK.load(Ordering::Relaxed))),
+            cf_port80: Arc::new(CfPort80Fallback::new(
+                CF_PORT80_FALLBACK.load(Ordering::Relaxed),
+            )),
         }
     }
 
@@ -981,8 +1096,7 @@ impl ProxyPools {
     }
 
     pub(crate) fn worker_probe_uses_tls(&self) -> bool {
-        !DISABLE_SECURE.load(Ordering::Relaxed)
-            && self.cf_worker.prefer_tls.load(Ordering::Relaxed)
+        !DISABLE_SECURE.load(Ordering::Relaxed) && self.cf_worker.prefer_tls.load(Ordering::Relaxed)
     }
 
     pub async fn close_all(&self) {
@@ -1012,13 +1126,19 @@ pub(crate) struct ProxyNetwork {
 impl ProxyNetwork {
     pub(crate) fn new(root: &CancellationToken) -> Self {
         let cancel = root.child_token();
-        Self { pools: Arc::new(ProxyPools::new(cancel.clone())), cancel }
+        Self {
+            pools: Arc::new(ProxyPools::new(cancel.clone())),
+            cancel,
+        }
     }
 
     fn next(&self, root: &CancellationToken) -> Self {
         let cancel = root.child_token();
         let worker_cooldowns = self.pools.cf_worker.exhausted_until.clone();
-        let pools = Arc::new(ProxyPools::with_worker_cooldowns(cancel.clone(), worker_cooldowns));
+        let pools = Arc::new(ProxyPools::with_worker_cooldowns(
+            cancel.clone(),
+            worker_cooldowns,
+        ));
         Self { pools, cancel }
     }
 }
@@ -1029,14 +1149,25 @@ async fn network_refresh_keeps_existing_worker_cooldowns() {
     let root = CancellationToken::new();
     let before = ProxyNetwork::new(&root);
     let worker = "quota.example".to_owned();
-    before.pools.cf_worker.exhausted_until.lock().await.insert(worker.clone(), now_monotonic() + 120.0);
+    before
+        .pools
+        .cf_worker
+        .exhausted_until
+        .lock()
+        .await
+        .insert(worker.clone(), now_monotonic() + 120.0);
 
     before.cancel.cancel();
     before.pools.close_for_network_change().await;
     let after = before.next(&root);
     assert!(!Arc::ptr_eq(&before.pools, &after.pools));
     assert!(!after.cancel.is_cancelled());
-    assert!(after.pools.cf_worker.available_domains(&[worker]).await.is_empty());
+    assert!(after
+        .pools
+        .cf_worker
+        .available_domains(&[worker])
+        .await
+        .is_empty());
     root.cancel();
     assert!(after.cancel.is_cancelled());
 }
@@ -1194,7 +1325,9 @@ pub async fn bridge_ws<R, W>(
                 Err(error) => {
                     let reason = match error {
                         WsError::PeerClosed(_) => error.compact(),
-                        WsError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => "eof".to_string(),
+                        WsError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            "eof".to_string()
+                        }
                         WsError::Io(error) => error.kind().to_string(),
                         _ => "ws_error".to_string(),
                     };
@@ -1373,12 +1506,23 @@ where
         Some(Ok(Ok(remote))) => remote,
         Some(Ok(Err(error))) => {
             attempt.failed();
-            lwarn!("[{}] TCP fallback to {}:{} failed: {}", label, dst, port, error.kind());
+            lwarn!(
+                "[{}] TCP fallback to {}:{} failed: {}",
+                label,
+                dst,
+                port,
+                error.kind()
+            );
             return Err(TcpSetupError::Unavailable);
         }
         Some(Err(_)) => {
             attempt.failed();
-            lwarn!("[{}] TCP fallback to {}:{} failed: timeout", label, dst, port);
+            lwarn!(
+                "[{}] TCP fallback to {}:{} failed: timeout",
+                label,
+                dst,
+                port
+            );
             return Err(TcpSetupError::Unavailable);
         }
         None => return Err(TcpSetupError::ClientGone),
@@ -1417,7 +1561,11 @@ async fn try_cfproxy_base_domain(
         );
         return None;
     }
-    let _permit = if early_retry { None } else { Some(acquire_cfproxy_attempt_slot().await?) };
+    let _permit = if early_retry {
+        None
+    } else {
+        Some(acquire_cfproxy_attempt_slot().await?)
+    };
     if cfproxy_429_cooldown_remaining(&base_domain) > Duration::ZERO {
         return None;
     }
@@ -1425,7 +1573,9 @@ async fn try_cfproxy_base_domain(
     let domain = format!("kws{}.{}", dc, base_domain);
     ldebug!(" CF try {}", domain);
 
-    let CfDial { result, via_doh, .. } = if early_retry {
+    let CfDial {
+        result, via_doh, ..
+    } = if early_retry {
         cf_connect_domain_early(&base_domain, &domain, ws_path, fallback).await?
     } else {
         cf_connect_domain(&base_domain, &domain, ws_path, fallback).await?
@@ -1434,7 +1584,12 @@ async fn try_cfproxy_base_domain(
     match result {
         Ok(ws) => {
             clear_cfproxy_429_cooldown(&base_domain);
-            ldebug!(" CF ok {} via {} port={}", domain, via, if ws.secure { 443 } else { 80 });
+            ldebug!(
+                " CF ok {} via {} port={}",
+                domain,
+                via,
+                if ws.secure { 443 } else { 80 }
+            );
             Some((ws, base_domain))
         }
         Err(e) => {
@@ -1442,8 +1597,14 @@ async fn try_cfproxy_base_domain(
                 mark_cfproxy_429_cooldown(&base_domain, &e.cause);
             }
             log_cf_conn_error(
-                &format!(" CF fail {} via {} port={} stage={}: {}",
-                    domain, via, e.port, e.stage, e.cause.compact()),
+                &format!(
+                    " CF fail {} via {} port={} stage={}: {}",
+                    domain,
+                    via,
+                    e.port,
+                    e.stage,
+                    e.cause.compact()
+                ),
                 &e.cause,
             );
             None
@@ -1472,7 +1633,8 @@ async fn cfproxy_acquire_ws(
         let secure = fallback.use_tls();
         crate::balancer::BALANCER.write().media_domains(dc, |base| {
             let base = normalize_cf_domain(base);
-            !base.is_empty() && !fallback.is_cooling(&base, secure)
+            !base.is_empty()
+                && !fallback.is_cooling(&base, secure)
                 && cfproxy_429_cooldown_remaining(&base).is_zero()
         })
     } else {
@@ -1491,10 +1653,14 @@ async fn cfproxy_acquire_ws(
     );
 
     let mut selected = if early_retry {
-        let base = ordered.iter().map(|domain| normalize_cf_domain(domain)).find(|base| {
-            !base.is_empty() && fallback.can_retry_early(base)
-                && cfproxy_429_cooldown_remaining(base).is_zero()
-        })?;
+        let base = ordered
+            .iter()
+            .map(|domain| normalize_cf_domain(domain))
+            .find(|base| {
+                !base.is_empty()
+                    && fallback.can_retry_early(base)
+                    && cfproxy_429_cooldown_remaining(base).is_zero()
+            })?;
         try_cfproxy_base_domain(dc, &base, ws_path, fallback, true).await
     } else {
         try_cfproxy_base_domain(dc, &ordered[0], ws_path, fallback, false).await
@@ -1527,7 +1693,11 @@ async fn cfproxy_acquire_ws(
 
     match selected {
         Some((ws, chosen_domain)) => {
-            if !is_media && crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen_domain) {
+            if !is_media
+                && crate::balancer::BALANCER
+                    .write()
+                    .update_domain_for_dc(dc, &chosen_domain)
+            {
                 linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
             }
             Some((ws, chosen_domain))
@@ -1595,12 +1765,22 @@ where
             );
             Some(ws)
         } else {
-            let dial = pools.cf_worker.connect_one(&worker_domains, &fallback_dst, dc, Duration::from_secs(10));
-            let Some(connected) = during_client_setup(&mut conn_read, dial).await else { return false };
+            let dial = pools.cf_worker.connect_one(
+                &worker_domains,
+                &fallback_dst,
+                dc,
+                Duration::from_secs(10),
+            );
+            let Some(connected) = during_client_setup(&mut conn_read, dial).await else {
+                return false;
+            };
             connected.map(|(ws, _)| ws)
         };
         if let Some(ws) = worker_ws {
-            let Some(init) = during_client_setup(&mut conn_read, ws.send_init(relay_init)).await else { return false };
+            let Some(init) = during_client_setup(&mut conn_read, ws.send_init(relay_init)).await
+            else {
+                return false;
+            };
             if init.is_ok() {
                 STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
                 STATS.record_upstream_route(if ws.secure {
@@ -1629,13 +1809,11 @@ where
     }
 
     // H2 belongs only to CF media fallback, after worker WS and after a direct pool miss.
-    if use_cf
-        && is_media
-        && H2_MEDIA_ENABLED.load(Ordering::Relaxed)
-        && pools.cf_port80.use_tls()
-    {
+    if use_cf && is_media && H2_MEDIA_ENABLED.load(Ordering::Relaxed) && pools.cf_port80.use_tls() {
         let dial = pools.h2.open(dc, &label, &pools.cf_port80);
-        let Some(lane) = during_client_setup(&mut conn_read, dial).await else { return false };
+        let Some(lane) = during_client_setup(&mut conn_read, dial).await else {
+            return false;
+        };
         if let Some(lane) = lane {
             STATS.connections_h2.fetch_add(1, Ordering::Relaxed);
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
@@ -1659,10 +1837,23 @@ where
     let mut early_retry = false;
     while !cancel_token.is_cancelled() {
         if use_cf {
-            let dial = cfproxy_acquire_ws(dc, is_media, ws_path, &pools.cf_port80, &cancel_token, early_retry);
-            let Some(connected) = during_client_setup(&mut conn_read, dial).await else { return false };
+            let dial = cfproxy_acquire_ws(
+                dc,
+                is_media,
+                ws_path,
+                &pools.cf_port80,
+                &cancel_token,
+                early_retry,
+            );
+            let Some(connected) = during_client_setup(&mut conn_read, dial).await else {
+                return false;
+            };
             if let Some((ws, _chosen_domain)) = connected {
-                let Some(init) = during_client_setup(&mut conn_read, ws.send_init(relay_init)).await else { return false };
+                let Some(init) =
+                    during_client_setup(&mut conn_read, ws.send_init(relay_init)).await
+                else {
+                    return false;
+                };
                 if init.is_ok() {
                     STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
                     STATS.record_upstream_route(if ws.secure {
@@ -1738,7 +1929,9 @@ async fn drain_bad_handshake<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io
     while remaining > 0 {
         let want = remaining.min(buffer.len());
         let read = reader.read(&mut buffer[..want]).await?;
-        if read == 0 { break; }
+        if read == 0 {
+            break;
+        }
         remaining -= read;
     }
     Ok(())
@@ -1906,7 +2099,11 @@ async fn serve_core<R, W>(
     if !valid_proto(proto) {
         STATS.connections_bad.fetch_add(1, Ordering::Relaxed);
         lwarn!("[{}] bad handshake (wrong secret or proto)", label);
-        let _ = tokio::time::timeout(BAD_HANDSHAKE_DRAIN_TIMEOUT, drain_bad_handshake(&mut conn_read)).await;
+        let _ = tokio::time::timeout(
+            BAD_HANDSHAKE_DRAIN_TIMEOUT,
+            drain_bad_handshake(&mut conn_read),
+        )
+        .await;
         return;
     }
 
@@ -2003,7 +2200,10 @@ async fn serve_core<R, W>(
         None
     };
     if let Some(direct) = ws.take() {
-        let Some(init) = during_client_setup(&mut conn_read, direct.send_init(&relay_init)).await else { return };
+        let Some(init) = during_client_setup(&mut conn_read, direct.send_init(&relay_init)).await
+        else {
+            return;
+        };
         if init.is_ok() {
             STATS.connections_ws.fetch_add(1, Ordering::Relaxed);
             STATS.record_upstream_route(UpstreamRoute::DirectWebSocket);
@@ -2225,11 +2425,17 @@ mod fallback_regression_tests {
 
     async fn wait_until(mut ready: impl AsyncFnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !ready().await { tokio::time::sleep(Duration::from_millis(1)).await; }
-        }).await.unwrap();
+            while !ready().await {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
-    fn worker_pool(results: Vec<Option<(RawWebSocket, String)>>) -> (CfWorkerPool, Arc<std::sync::atomic::AtomicUsize>) {
+    fn worker_pool(
+        results: Vec<Option<(RawWebSocket, String)>>,
+    ) -> (CfWorkerPool, Arc<std::sync::atomic::AtomicUsize>) {
         let mut pool = CfWorkerPool::new(CancellationToken::new());
         pool.timing.check_interval = Duration::from_millis(5);
         pool.timing.backoff_initial = 0.03;
@@ -2238,7 +2444,8 @@ mod fallback_regression_tests {
         pool.connector = Some(Arc::new({
             let calls = calls.clone();
             move || {
-                let results = results.clone(); let calls = calls.clone();
+                let results = results.clone();
+                let calls = calls.clone();
                 Box::pin(async move {
                     calls.fetch_add(1, Ordering::Relaxed);
                     results.lock().await.pop_front().flatten()
@@ -2251,7 +2458,12 @@ mod fallback_regression_tests {
     #[test]
     fn worker_refill_backoff_is_exponential_capped_and_overflow_safe() {
         let mut state = CfRefillBackoff::default();
-        for (index, expected) in [1., 2., 4., 8., 16., 32., 64., 128., 256., 512., 1024., 2048., 3600., 3600.].into_iter().enumerate() {
+        for (index, expected) in [
+            1., 2., 4., 8., 16., 32., 64., 128., 256., 512., 1024., 2048., 3600., 3600.,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(state.failed(100., 1., 3600.), expected);
             assert_eq!(state.retry_at, 100. + expected);
             assert_eq!(state.failures as usize, index + 1);
@@ -2265,8 +2477,16 @@ mod fallback_regression_tests {
         let (ready, _peer) = crate::ws::test_socket().await;
         let (pool, calls) = worker_pool(vec![None, Some((ready, "worker.example".into()))]);
         let pool = Arc::new(pool);
-        pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()]).await;
-        wait_until(async || pool.idle.lock().await.get(&2).is_some_and(|bucket| !bucket.is_empty())).await;
+        pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
+            .await;
+        wait_until(async || {
+            pool.idle
+                .lock()
+                .await
+                .get(&2)
+                .is_some_and(|bucket| !bucket.is_empty())
+        })
+        .await;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(pool.refill_failures.lock().await.is_empty());
         pool.reset().await;
@@ -2280,14 +2500,32 @@ mod fallback_regression_tests {
         let (ready, _new_peer) = crate::ws::test_socket().await;
         let (mut pool, calls) = worker_pool(vec![Some((ready, "worker.example".into()))]);
         pool.timing.max_age = 0.05;
-        pool.idle.get_mut().insert(2, VecDeque::from([CfWorkerEntry {
-            ws: stale, created: now_monotonic(), worker_domain: "worker.example".into(),
-        }]));
+        pool.idle.get_mut().insert(
+            2,
+            VecDeque::from([CfWorkerEntry {
+                ws: stale,
+                created: now_monotonic(),
+                worker_domain: "worker.example".into(),
+            }]),
+        );
         let pool = Arc::new(pool);
-        pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()]).await;
-        wait_until(async || calls.load(Ordering::Relaxed) == 1 && pool.idle.lock().await.get(&2).is_some_and(|bucket| !bucket.is_empty())).await;
+        pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
+            .await;
+        wait_until(async || {
+            calls.load(Ordering::Relaxed) == 1
+                && pool
+                    .idle
+                    .lock()
+                    .await
+                    .get(&2)
+                    .is_some_and(|bucket| !bucket.is_empty())
+        })
+        .await;
         let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), old_peer.read_to_end(&mut bytes)).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), old_peer.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
         pool.reset().await;
     }
 
@@ -2297,11 +2535,17 @@ mod fallback_regression_tests {
         pool.timing.backoff_initial = 0.1;
         let pool = Arc::new(pool);
         for _ in 0..10 {
-            assert!(pool.get(2, "192.0.2.2".into(), vec!["worker.example".into()]).await.is_none());
+            assert!(pool
+                .get(2, "192.0.2.2".into(), vec!["worker.example".into()])
+                .await
+                .is_none());
         }
         wait_until(async || !pool.refill_failures.lock().await.is_empty()).await;
         for _ in 0..10 {
-            assert!(pool.get(2, "192.0.2.2".into(), vec!["worker.example".into()]).await.is_none());
+            assert!(pool
+                .get(2, "192.0.2.2".into(), vec!["worker.example".into()])
+                .await
+                .is_none());
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         pool.reset().await;
@@ -2316,19 +2560,36 @@ mod fallback_regression_tests {
     async fn worker_miss_replaces_eof_and_closed_sockets_and_empty_domains_disable_pool() {
         for closed in [false, true] {
             let (stale, peer) = crate::ws::test_socket().await;
-            if closed { stale.closed.store(true, Ordering::Relaxed); }
+            if closed {
+                stale.closed.store(true, Ordering::Relaxed);
+            }
             drop(peer);
             let (ready, _peer) = crate::ws::test_socket().await;
             let (mut pool, calls) = worker_pool(vec![Some((ready, "worker.example".into()))]);
-            pool.idle.get_mut().insert(2, VecDeque::from([CfWorkerEntry {
-                ws: stale, created: now_monotonic(), worker_domain: "worker.example".into(),
-            }]));
+            pool.idle.get_mut().insert(
+                2,
+                VecDeque::from([CfWorkerEntry {
+                    ws: stale,
+                    created: now_monotonic(),
+                    worker_domain: "worker.example".into(),
+                }]),
+            );
             let pool = Arc::new(pool);
             assert!(pool.get(2, "192.0.2.2".into(), vec![]).await.is_none());
             assert_eq!(calls.load(Ordering::Relaxed), 0);
             tokio::time::sleep(Duration::from_millis(5)).await;
-            assert!(pool.get(2, "192.0.2.2".into(), vec!["worker.example".into()]).await.is_none());
-            wait_until(async || pool.idle.lock().await.get(&2).is_some_and(|bucket| !bucket.is_empty())).await;
+            assert!(pool
+                .get(2, "192.0.2.2".into(), vec!["worker.example".into()])
+                .await
+                .is_none());
+            wait_until(async || {
+                pool.idle
+                    .lock()
+                    .await
+                    .get(&2)
+                    .is_some_and(|bucket| !bucket.is_empty())
+            })
+            .await;
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             pool.reset().await;
         }
@@ -2363,16 +2624,26 @@ mod fallback_regression_tests {
         drain_bad_handshake(&mut reader).await.unwrap();
         assert!(reader.is_empty());
         let (mut stalled, _peer) = tokio::io::duplex(16);
-        assert!(tokio::time::timeout(Duration::from_millis(20), drain_bad_handshake(&mut stalled)).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), drain_bad_handshake(&mut stalled))
+                .await
+                .is_err()
+        );
     }
     #[test]
     fn tcp_attempt_is_unique_and_failure_backs_off() {
         let dst = "192.0.2.123";
         let attempt = TcpAttempt::begin(dst, 443).unwrap();
-        assert!(matches!(TcpAttempt::begin(dst, 443), Err(TcpSetupError::AlreadyConnecting)));
+        assert!(matches!(
+            TcpAttempt::begin(dst, 443),
+            Err(TcpSetupError::AlreadyConnecting)
+        ));
         attempt.failed();
         drop(attempt);
-        assert!(matches!(TcpAttempt::begin(dst, 443), Err(TcpSetupError::Unavailable)));
+        assert!(matches!(
+            TcpAttempt::begin(dst, 443),
+            Err(TcpSetupError::Unavailable)
+        ));
         let key = (dst.to_string(), 443);
         let state = TCP_BACKOFF.lock();
         let entry = state.get(&key).unwrap();
@@ -2402,13 +2673,19 @@ mod fallback_regression_tests {
         let (client, peer) = tokio::io::duplex(64);
         let mut reader = BufReader::with_capacity(1, client);
         drop(peer);
-        assert_eq!(during_client_setup(&mut reader, std::future::pending::<()>()).await, None);
+        assert_eq!(
+            during_client_setup(&mut reader, std::future::pending::<()>()).await,
+            None
+        );
 
         let (client, mut peer) = tokio::io::duplex(64);
         let mut reader = BufReader::with_capacity(1, client);
         peer.write_all(b"first packet").await.unwrap();
         peer.shutdown().await.unwrap();
-        assert_eq!(during_client_setup(&mut reader, async { 42 }).await, Some(42));
+        assert_eq!(
+            during_client_setup(&mut reader, async { 42 }).await,
+            Some(42)
+        );
         let mut payload = Vec::new();
         reader.read_to_end(&mut payload).await.unwrap();
         assert_eq!(payload, b"first packet");
@@ -2421,7 +2698,11 @@ mod fallback_regression_tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let observation = || {
                 let summary = STATS.summary();
-                summary.rsplit_once(" upstream_route=").unwrap().1.to_owned()
+                summary
+                    .rsplit_once(" upstream_route=")
+                    .unwrap()
+                    .1
+                    .to_owned()
             };
             let attempt = async |port| {
                 let (reader, _client) = tokio::io::duplex(64);
@@ -2439,7 +2720,10 @@ mod fallback_regression_tests {
             let refused = tokio::net::TcpSocket::new_v4().unwrap();
             refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
             let before = observation();
-            assert!(matches!(attempt(refused.local_addr().unwrap().port()).await, Err(TcpSetupError::Unavailable)));
+            assert!(matches!(
+                attempt(refused.local_addr().unwrap().port()).await,
+                Err(TcpSetupError::Unavailable)
+            ));
             assert_eq!(observation(), before);
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2476,7 +2760,10 @@ mod fallback_regression_tests {
 
         let (pool, calls) = worker_pool(vec![]);
         let pool = Arc::new(pool);
-        let domains = vec!["limited.example".to_owned(), "unavailable.example".to_owned()];
+        let domains = vec![
+            "limited.example".to_owned(),
+            "unavailable.example".to_owned(),
+        ];
         pool.report_failure(&domains[0], &rejection(403)).await;
         assert_eq!(pool.available_domains(&domains).await.len(), 2);
         pool.report_failure(&domains[0], &rejection(429)).await;
@@ -2488,7 +2775,8 @@ mod fallback_regression_tests {
         assert!((exhausted[&domains[1]] - now - 60.0).abs() < 1.0);
         let earliest = exhausted.values().copied().reduce(f64::min);
         assert_eq!(pool.next_worker_retry(&domains, now).await, earliest);
-        pool.refill_now(2, "192.0.2.2".into(), domains.clone()).await;
+        pool.refill_now(2, "192.0.2.2".into(), domains.clone())
+            .await;
         assert!(pool.refilling.lock().await.is_empty());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         pool.reset().await;

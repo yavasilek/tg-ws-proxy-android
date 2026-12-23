@@ -55,7 +55,12 @@ pub fn normalize_cf_domain(s: &str) -> String {
 }
 
 pub fn default_cfproxy_domains() -> Vec<String> {
-    normalize_domain_pool(&CFPROXY_ENC.iter().map(|s| normalize_cf_domain(s)).collect::<Vec<_>>())
+    normalize_domain_pool(
+        &CFPROXY_ENC
+            .iter()
+            .map(|s| normalize_cf_domain(s))
+            .collect::<Vec<_>>(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -88,7 +93,10 @@ fn retry_after_delay(header: Option<&str>, now: SystemTime) -> Option<Duration> 
     let delay = if !header.is_empty() && header.bytes().all(|byte| byte.is_ascii_digit()) {
         Duration::from_secs(header.parse().unwrap_or(u64::MAX))
     } else {
-        httpdate::parse_http_date(header).ok()?.duration_since(now).ok()?
+        httpdate::parse_http_date(header)
+            .ok()?
+            .duration_since(now)
+            .ok()?
     };
     (!delay.is_zero()).then(|| delay.min(CFPROXY_429_MAX_COOLDOWN))
 }
@@ -105,7 +113,10 @@ fn advance_cfproxy_429_cooldown(
         state.until = Some(until);
         return until;
     }
-    if state.until.is_none_or(|until| now.saturating_duration_since(until) > CFPROXY_429_MAX_COOLDOWN) {
+    if state
+        .until
+        .is_none_or(|until| now.saturating_duration_since(until) > CFPROXY_429_MAX_COOLDOWN)
+    {
         state.strikes = 0;
     }
     let delay = retry_after.unwrap_or_else(|| {
@@ -125,7 +136,8 @@ fn advance_cfproxy_429_cooldown(
 }
 
 pub fn mark_cfproxy_429_cooldown(domain: &str, err: &WsError) {
-    let header = err.handshake()
+    let header = err
+        .handshake()
         .and_then(|handshake| handshake.headers.get("retry-after"))
         .map(String::as_str);
     mark_cfproxy_429_from_header(domain, header);
@@ -154,7 +166,8 @@ pub(crate) fn mark_cfproxy_429_from_header(domain: &str, retry_after: Option<&st
 
 pub fn cfproxy_429_cooldown_remaining(domain: &str) -> Duration {
     let domain = normalize_cf_domain(domain);
-    CFPROXY_429.read()
+    CFPROXY_429
+        .read()
         .get(&domain)
         .and_then(|state| state.until)
         .map(|until| until.saturating_duration_since(Instant::now()))
@@ -170,8 +183,14 @@ pub async fn acquire_cfproxy_attempt_slot() -> Option<tokio::sync::SemaphorePerm
 pub fn init_cfproxy_domains() {
     let mut cfg = CFPROXY.write();
     let custom = coerce_domain_list_str(&cfg.user_domain);
-    cfg.domains = if custom.is_empty() { default_cfproxy_domains() } else { custom };
-    crate::balancer::BALANCER.write().update_domains_list(&cfg.domains);
+    cfg.domains = if custom.is_empty() {
+        default_cfproxy_domains()
+    } else {
+        custom
+    };
+    crate::balancer::BALANCER
+        .write()
+        .update_domains_list(&cfg.domains);
 }
 
 // ---------------------------------------------------------------------------
@@ -366,8 +385,16 @@ impl CfPort80Fallback {
         }
         let active = &mut port.pause;
         if active.is_none_or(|pause| pause.until <= now) {
-            *active = Some(CfTransportPause { until: now + CF_TIMEOUT_COOLDOWN, reason });
-            ldebug!(" CF {} port={} {:?} cooldown 30s", base, if secure { 443 } else { 80 }, reason);
+            *active = Some(CfTransportPause {
+                until: now + CF_TIMEOUT_COOLDOWN,
+                reason,
+            });
+            ldebug!(
+                " CF {} port={} {:?} cooldown 30s",
+                base,
+                if secure { 443 } else { 80 },
+                reason
+            );
         } else if reason == CfPauseReason::TransportError {
             // A concurrent definitive error must not leave a timeout that permits a downgrade.
             if let Some(pause) = active {
@@ -401,10 +428,16 @@ impl CfPort80Fallback {
         })
     }
 
-    fn try_claim_early_retry(&self, base: &str, secure: bool) -> Option<tokio::sync::MutexGuard<'_, Option<Instant>>> {
+    fn try_claim_early_retry(
+        &self,
+        base: &str,
+        secure: bool,
+    ) -> Option<tokio::sync::MutexGuard<'_, Option<Instant>>> {
         let mut retry_after = self.early_retry_after.try_lock().ok()?;
         let now = Instant::now();
-        if retry_after.is_some_and(|until| until > now) || !self.early_retry_candidate(base, secure, now) {
+        if retry_after.is_some_and(|until| until > now)
+            || !self.early_retry_candidate(base, secure, now)
+        {
             return None;
         }
         *retry_after = Some(now + CF_TIMEOUT_COOLDOWN);
@@ -415,7 +448,10 @@ impl CfPort80Fallback {
         if self.enabled && !DISABLE_SECURE.load(Ordering::Relaxed) {
             let prefers_port80 = !secure;
             if self.prefer_port80.swap(prefers_port80, Ordering::Relaxed) != prefers_port80 {
-                linfo!(" CF selected port={} for this network", if secure { 443 } else { 80 });
+                linfo!(
+                    " CF selected port={} for this network",
+                    if secure { 443 } else { 80 }
+                );
             }
         }
     }
@@ -437,7 +473,10 @@ pub(crate) async fn cf_connect_domain(
     let first = fallback.use_tls();
     let alternate = fallback.enabled && !DISABLE_SECURE.load(Ordering::Relaxed);
     let mut failed = None;
-    for secure in [first, !first].into_iter().take(if alternate { 2 } else { 1 }) {
+    for secure in [first, !first]
+        .into_iter()
+        .take(if alternate { 2 } else { 1 })
+    {
         if let Some(reason) = fallback.pause_reason(base_domain, secure) {
             if secure == first && reason == CfPauseReason::TransportError {
                 break;
@@ -445,7 +484,9 @@ pub(crate) async fn cf_connect_domain(
             continue;
         }
         let _probe = if !secure && first {
-            let Ok(probe) = fallback.probe.try_lock() else { break };
+            let Ok(probe) = fallback.probe.try_lock() else {
+                break;
+            };
             ldebug!(" CF {} trying port 80 after TLS timeouts", domain);
             Some(probe)
         } else {
@@ -484,11 +525,17 @@ pub(crate) async fn cf_connect_domain_early(
     let secure = fallback.use_tls();
     let _claim = fallback.try_claim_early_retry(base_domain, secure)?;
     let path = if path.is_empty() { "/apiws" } else { path };
-    ldebug!(" CF early retry {} port={}", base_domain, if secure { 443 } else { 80 });
+    ldebug!(
+        " CF early retry {} port={}",
+        base_domain,
+        if secure { 443 } else { 80 }
+    );
     let dial = tokio::time::timeout(
         CF_EARLY_RETRY_BUDGET,
         connect_cf_host(domain, path, CF_EARLY_RETRY_DIAL_TIMEOUT, secure),
-    ).await.ok()?;
+    )
+    .await
+    .ok()?;
     match &dial.result {
         Ok(_) => {
             if let Some(ports) = fallback.port_health.lock().get_mut(base_domain) {
@@ -516,22 +563,43 @@ fn is_immediate_transport_error(error: &WsError) -> bool {
 }
 
 pub(crate) async fn connect_cf_host(
-    domain: &str, path: &str, timeout: Duration, secure: bool,
+    domain: &str,
+    path: &str,
+    timeout: Duration,
+    secure: bool,
 ) -> CfDial {
     let first = ws_connect_detailed(domain, domain, path, timeout, None, secure).await;
     let host_error = match first {
-        Ok(_) => return CfDial { result: first, via_doh: false, only_timeouts: false },
+        Ok(_) => {
+            return CfDial {
+                result: first,
+                via_doh: false,
+                only_timeouts: false,
+            }
+        }
         Err(ref error) if is_http_status_error(&error.cause, 429) => {
-            return CfDial { result: first, via_doh: false, only_timeouts: false };
+            return CfDial {
+                result: first,
+                via_doh: false,
+                only_timeouts: false,
+            };
         }
         Err(e) => e,
     };
     let host_timed_out = host_error.cause.is_timeout();
     let Some(resolved_ip) = resolve_doh(domain).await.filter(|ip| !ip.is_empty()) else {
-        return CfDial { result: Err(host_error), via_doh: false, only_timeouts: host_timed_out };
+        return CfDial {
+            result: Err(host_error),
+            via_doh: false,
+            only_timeouts: host_timed_out,
+        };
     };
-    ldebug!(" CF port={} stage={}: {}; trying DNS fallback", host_error.port,
-        host_error.stage, host_error.cause.compact());
+    ldebug!(
+        " CF port={} stage={}: {}; trying DNS fallback",
+        host_error.port,
+        host_error.stage,
+        host_error.cause.compact()
+    );
     let result = ws_connect_detailed(&resolved_ip, domain, path, timeout, None, secure).await;
     cf_dns_attempt_result(host_error, result)
 }
@@ -541,13 +609,23 @@ fn cf_dns_attempt_result(
     result: Result<RawWebSocket, WsConnectError>,
 ) -> CfDial {
     if is_http_status_error(&host_error.cause, 403)
-        && result.as_ref().is_err_and(|error| !is_http_status_error(&error.cause, 429))
+        && result
+            .as_ref()
+            .is_err_and(|error| !is_http_status_error(&error.cause, 429))
     {
-        return CfDial { result: Err(host_error), via_doh: false, only_timeouts: false };
+        return CfDial {
+            result: Err(host_error),
+            via_doh: false,
+            only_timeouts: false,
+        };
     }
     let only_timeouts = host_error.cause.is_timeout()
         && result.as_ref().is_err_and(|error| error.cause.is_timeout());
-    CfDial { result, via_doh: true, only_timeouts }
+    CfDial {
+        result,
+        via_doh: true,
+        only_timeouts,
+    }
 }
 
 pub fn log_cf_conn_error(msg: &str, err: &WsError) {
@@ -574,7 +652,8 @@ mod tests {
 
     #[tokio::test]
     async fn doh_bounds_the_body_and_selects_only_ipv4_records_from_successful_replies() {
-        let answer = br#"{"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"192.0.2.8"}]}"#;
+        let answer =
+            br#"{"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"192.0.2.8"}]}"#;
         let response = |status, size| {
             let mut bytes = answer.to_vec();
             bytes.resize(size, b' ');
@@ -586,7 +665,10 @@ mod tests {
         };
         let valid = read_doh_answer(response(200, MAX_DOH_RESPONSE)).await;
         assert_eq!(valid.as_deref(), Some("192.0.2.8"));
-        assert_eq!(read_doh_answer(response(200, MAX_DOH_RESPONSE + 1)).await, None);
+        assert_eq!(
+            read_doh_answer(response(200, MAX_DOH_RESPONSE + 1)).await,
+            None
+        );
         assert_eq!(read_doh_answer(response(302, answer.len())).await, None);
         assert_eq!(read_doh_answer(response(200, 6)).await, None);
     }
@@ -596,7 +678,10 @@ mod tests {
         let now = httpdate::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
         let expected = Some(Duration::from_secs(120));
         assert_eq!(retry_after_delay(Some(" 120 "), now), expected);
-        assert_eq!(retry_after_delay(Some("Sun, 06 Nov 1994 08:51:37 GMT"), now), expected);
+        assert_eq!(
+            retry_after_delay(Some("Sun, 06 Nov 1994 08:51:37 GMT"), now),
+            expected
+        );
         assert_eq!(
             retry_after_delay(Some("184467440737095516160"), now),
             Some(CFPROXY_429_MAX_COOLDOWN)
@@ -613,12 +698,16 @@ mod tests {
         let first_deadline = advance_cfproxy_429_cooldown(&mut state, start, None);
         assert_eq!(first_deadline, start + CFPROXY_429_COOLDOWN);
         let later = start + Duration::from_secs(5);
-        assert_eq!(advance_cfproxy_429_cooldown(&mut state, later, None), first_deadline);
+        assert_eq!(
+            advance_cfproxy_429_cooldown(&mut state, later, None),
+            first_deadline
+        );
         assert_eq!(
             advance_cfproxy_429_cooldown(&mut state, later, Some(Duration::from_secs(1))),
             first_deadline
         );
-        let extended = advance_cfproxy_429_cooldown(&mut state, later, Some(Duration::from_secs(120)));
+        let extended =
+            advance_cfproxy_429_cooldown(&mut state, later, Some(Duration::from_secs(120)));
         assert_eq!(extended, later + Duration::from_secs(120));
         assert_eq!(state.strikes, 1);
         let second_deadline = advance_cfproxy_429_cooldown(&mut state, extended, None);
@@ -642,9 +731,10 @@ mod tests {
     fn signed_release_contains_complete_valid_relay_set() {
         let domains = default_cfproxy_domains();
         assert_eq!(domains.len(), 20);
-        assert!(domains.iter().all(|d| is_valid_domain(d) && d.ends_with(".co.uk")));
+        assert!(domains
+            .iter()
+            .all(|d| is_valid_domain(d) && d.ends_with(".co.uk")));
     }
-
 
     #[test]
     fn configured_domain_list_stays_separate_when_proxy_initializes() {
@@ -653,7 +743,11 @@ mod tests {
 
         let saved_config = {
             let cfg = CFPROXY.read();
-            (cfg.user_domain.clone(), cfg.domains.clone(), cfg.active.clone())
+            (
+                cfg.user_domain.clone(),
+                cfg.domains.clone(),
+                cfg.active.clone(),
+            )
         };
         let saved_balancer = std::mem::replace(&mut *BALANCER.write(), Balancer::new());
         let was_enabled = CFPROXY_ENABLED.load(Ordering::Relaxed);
@@ -683,7 +777,15 @@ mod tests {
         assert!(!fallback.is_cooling("relay.example", false));
         assert!(!fallback.is_cooling("other.example", true));
         assert!(!CfPort80Fallback::new(true).is_cooling("relay.example", true));
-        fallback.port_health.lock().get_mut("relay.example").unwrap()[1].pause.as_mut().unwrap().until = Instant::now();
+        fallback
+            .port_health
+            .lock()
+            .get_mut("relay.example")
+            .unwrap()[1]
+            .pause
+            .as_mut()
+            .unwrap()
+            .until = Instant::now();
         assert!(!fallback.is_cooling("relay.example", true));
     }
 
@@ -692,14 +794,23 @@ mod tests {
         use std::io::ErrorKind;
 
         let fallback = CfPort80Fallback::new(true);
-        for kind in [ErrorKind::ConnectionReset, ErrorKind::ConnectionRefused, ErrorKind::NetworkUnreachable] {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NetworkUnreachable,
+        ] {
             assert!(is_immediate_transport_error(&WsError::Io(kind.into())));
         }
         assert!(!is_immediate_transport_error(&WsError::Timeout));
-        assert!(!is_immediate_transport_error(&WsError::Io(ErrorKind::InvalidData.into())));
+        assert!(!is_immediate_transport_error(&WsError::Io(
+            ErrorKind::InvalidData.into()
+        )));
         for status_code in [403, 429] {
             let error = WsError::Handshake(crate::ws::WsHandshakeError {
-                status_code, status_line: String::new(), headers: HashMap::new(), location: String::new(),
+                status_code,
+                status_line: String::new(),
+                headers: HashMap::new(),
+                location: String::new(),
             });
             assert!(!is_immediate_transport_error(&error));
         }
@@ -707,7 +818,10 @@ mod tests {
         fallback.cool_after("relay.example", true, CfPauseReason::Timeout);
         fallback.cool_after("relay.example", true, CfPauseReason::TransportError);
         fallback.cool_after("relay.example", true, CfPauseReason::Timeout);
-        assert_eq!(fallback.pause_reason("relay.example", true), Some(CfPauseReason::TransportError));
+        assert_eq!(
+            fallback.pause_reason("relay.example", true),
+            Some(CfPauseReason::TransportError)
+        );
         assert!(!fallback.is_cooling("relay.example", false));
     }
 
@@ -726,7 +840,11 @@ mod tests {
         {
             let mut health = fallback.port_health.lock();
             for base in [eligible, other, immediate] {
-                health.get_mut(base).unwrap()[1].pause.as_mut().unwrap().until = now + Duration::from_secs(20);
+                health.get_mut(base).unwrap()[1]
+                    .pause
+                    .as_mut()
+                    .unwrap()
+                    .until = now + Duration::from_secs(20);
             }
         }
         assert!(fallback.is_cooling(immediate, true));
@@ -737,7 +855,11 @@ mod tests {
         drop(claim);
         assert!(fallback.try_claim_early_retry(other, true).is_none());
 
-        fallback.port_health.lock().get_mut(eligible).unwrap()[1].pause.as_mut().unwrap().until = now;
+        fallback.port_health.lock().get_mut(eligible).unwrap()[1]
+            .pause
+            .as_mut()
+            .unwrap()
+            .until = now;
         assert!(!fallback.is_cooling(eligible, true));
         assert!(!fallback.early_retry_candidate(eligible, true, now));
     }
@@ -750,21 +872,35 @@ mod tests {
                 port: 443,
                 stage: "WebSocket",
                 cause: WsError::Handshake(crate::ws::WsHandshakeError {
-                    status_code, status_line: String::new(), headers: HashMap::new(), location: String::new(),
+                    status_code,
+                    status_line: String::new(),
+                    headers: HashMap::new(),
+                    location: String::new(),
                 }),
             }
         }
 
         let fallback = CfPort80Fallback::new(true);
         fallback.cool_after(base, true, CfPauseReason::Timeout);
-        fallback.port_health.lock().get_mut(base).unwrap()[1].pause.as_mut().unwrap().until = Instant::now() + Duration::from_secs(20);
+        fallback.port_health.lock().get_mut(base).unwrap()[1]
+            .pause
+            .as_mut()
+            .unwrap()
+            .until = Instant::now() + Duration::from_secs(20);
         assert!(fallback.early_retry_candidate(base, true, Instant::now()));
 
-        let retry = cf_dns_attempt_result(rejection(403), Err(WsConnectError {
-            port: 443, stage: "TLS", cause: WsError::Timeout,
-        }));
+        let retry = cf_dns_attempt_result(
+            rejection(403),
+            Err(WsConnectError {
+                port: 443,
+                stage: "TLS",
+                cause: WsError::Timeout,
+            }),
+        );
         assert!(!retry.only_timeouts);
-        assert!(retry.result.is_err_and(|error| is_http_status_error(&error.cause, 403)));
+        assert!(retry
+            .result
+            .is_err_and(|error| is_http_status_error(&error.cause, 403)));
         fallback.record_http_denial(base, true);
         fallback.cool_after(base, true, CfPauseReason::Timeout);
         assert!(!fallback.is_cooling(base, true));
@@ -774,7 +910,9 @@ mod tests {
         assert!(!fallback.early_retry_candidate(base, true, Instant::now()));
 
         let rate_limit = cf_dns_attempt_result(rejection(403), Err(rejection(429)));
-        assert!(rate_limit.result.is_err_and(|error| is_http_status_error(&error.cause, 429)));
+        assert!(rate_limit
+            .result
+            .is_err_and(|error| is_http_status_error(&error.cause, 429)));
     }
 
     #[test]
