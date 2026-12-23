@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import android.os.Build
+import androidx.core.content.edit
 import androidx.compose.foundation.border
 import androidx.compose.ui.platform.LocalContext
 
@@ -131,7 +132,7 @@ internal fun AppearanceDialog(
                     label = "Русский",
                     selected = currentLang == "ru",
                     onClick = {
-                        prefs.edit().putString("app_language", "ru").apply()
+                        prefs.edit { putString("app_language", "ru") }
                         activity?.recreate()
                         onDismiss()
                     }
@@ -140,7 +141,7 @@ internal fun AppearanceDialog(
                     label = "English",
                     selected = currentLang == "en",
                     onClick = {
-                        prefs.edit().putString("app_language", "en").apply()
+                        prefs.edit { putString("app_language", "en") }
                         activity?.recreate()
                         onDismiss()
                     }

@@ -1,8 +1,9 @@
 package com.amurcanov.tgwsproxy.ui
 
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
+import androidx.core.content.edit
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.foundation.layout.*
@@ -41,10 +42,10 @@ internal fun BackgroundSetup(running: Boolean) {
     }
     if (!open) return
     fun close() {
-        prefs.edit().putBoolean("seen", true).apply()
+        prefs.edit { putBoolean("seen", true) }
         open = false
     }
-    val uri = Uri.parse("package:" + c.packageName)
+    val uri = ("package:" + c.packageName).toUri()
     val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, uri)
     fun launch(vararg intents: Intent) {
         for (intent in intents.toList() + listOf(details, Intent(Settings.ACTION_SETTINGS))) {
@@ -68,7 +69,7 @@ internal fun BackgroundSetup(running: Boolean) {
                     Text(stringResource(R.string.bg_restricted))
                     OutlinedButton(onClick = { launch() }) { Text(stringResource(R.string.bg_details)) }
                 }
-                if (access.dataSaver) {
+                if (Build.VERSION.SDK_INT >= 24 && access.dataSaver) {
                     Text(stringResource(R.string.bg_data))
                     OutlinedButton(onClick = {
                         launch(Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, uri))

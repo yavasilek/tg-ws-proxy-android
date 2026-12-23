@@ -4,11 +4,11 @@ import android.widget.Toast
 import com.amurcanov.tgwsproxy.R
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 
 fun openUrlInBrowser(context: Context, url: String) {
     try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri())
         context.startActivity(intent)
     } catch (error: RuntimeException) {
         if (error !is android.content.ActivityNotFoundException && error !is SecurityException) throw error

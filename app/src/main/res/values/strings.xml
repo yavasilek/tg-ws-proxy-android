@@ -29,14 +29,14 @@
     <string name="event_log">Event log</string>
     <string name="clear">Clear</string>
     <string name="info">Info</string>
-    <string name="update_checking">Checking GitHub releases...</string>
+    <string name="update_checking">Checking GitHub releases…</string>
     <string name="update_available_on_github">Version %1$s is available on GitHub</string>
     <string name="update_latest_version">Latest version: %1$s</string>
     <string name="update_last_check_failed">Last check failed</string>
     <string name="update_check_manually">Check GitHub manually</string>
     <string name="actions">Actions</string>
-    <string name="items_count">%1$d items</string>
-    <string name="links_count">%1$d links</string>
+    <string name="items_count">Items · %1$d</string>
+    <string name="links_count">Links · %1$d</string>
     <string name="raise_issue">Raise an issue</string>
     <string name="open_github_issue">Open a GitHub issue</string>
     <string name="build_report">Build report</string>
@@ -61,7 +61,7 @@
     <string name="help_auto_dc_title">Auto / data center addresses</string>
     <string name="help_auto_dc_text">When Cloudflare is enabled, manual DC addresses are usually not needed: the proxy uses the CF route. If Cloudflare is disabled, the connection goes directly to Telegram DCs, and you can set addresses manually. In normal mode DC2 and DC4 are usually enough; the other addresses are mainly for manual setup and diagnostics.</string>
     <string name="help_cloudflare_text">This mode routes the connection through WebSocket domains behind Cloudflare. It can be more stable on some mobile networks, but the result depends on routing, DNS, and the provider. If the connection became slower or less stable on your network, compare it with CF disabled.</string>
-    <string name="help_ws_pool_text">The number of pre-warmed WebSocket connections. A larger pool can reduce delay during the first connection and media loading, but increases background connections. For most cases 2-4 is enough; increase it only if you can see a real benefit on your network.</string>
+    <string name="help_ws_pool_text">The number of pre-warmed WebSocket connections. A larger pool can reduce delay during the first connection and media loading, but increases background connections. For most cases 2–4 is enough; increase it only if you can see a real benefit on your network.</string>
     <string name="help_secret_key_text">A special 16-byte MTProto encryption key. Change it only if someone else got access to your old connection link.</string>
     <string name="help_experimental_text">Opens manual setup for all regular and media data centers: DC1, DC3, DC5, DC203, and their media variants. It is useful for diagnostics, tests, and non-standard routes. If you do not explicitly need manual routing, keep this mode off.</string>
     <string name="help_autostart_text">Attempts to start the proxy automatically after device reboot. This is convenient if you use the local proxy all the time. On some firmware it may not start immediately: the system may finish it only after Android fully boots or after the first unlock.</string>
@@ -83,8 +83,8 @@
     <string name="nav_proxy">Proxy</string>
     <string name="nav_logs">Logs</string>
     <string name="invalid_port">Invalid port</string>
-    <string name="notification_starting">Starting proxy...</string>
-    <string name="notification_traffic">Traffic: %1$s · %2$d sess.</string>
+    <string name="notification_starting">Starting proxy…</string>
+    <string name="notification_traffic">Traffic: %1$s · Sessions: %2$d</string>
     <string name="notification_channel_name">Background Proxy</string>
     <string name="notification_channel_description">Proxy server status notification</string>
     <string name="notification_restart">Restart</string>
@@ -107,7 +107,7 @@
     <string name="engine_workers_help">Optional. Separate domains with spaces or commas.</string>
     <string name="engine_fake_tls">Fake TLS domain</string>
     <string name="engine_fake_tls_help">Optional ASCII domain. Changes the Telegram connection secret.</string>
-    <string name="invalid_network_settings">Check domain names and buffer size (4-4096 KB).</string>
+    <string name="invalid_network_settings">Check domain names and buffer size (4–4096 KB).</string>
     <string name="engine_advanced">Advanced settings</string>
     <string name="engine_test_dc">Use Telegram test datacenters</string>
     <string name="engine_proxy_protocol">Require PROXY protocol v1</string>
@@ -127,7 +127,7 @@
     <string name="support_report">Diagnostic report</string>
     <string name="support_report_help">Reproduce the issue, describe what happened, then build a report. Review the preview before sharing the TXT file. Common secrets, URLs and addresses are removed. Nothing is sent automatically.</string>
     <string name="support_description">What happened and when? (optional)</string>
-    <string name="support_preparing">Preparing...</string>
+    <string name="support_preparing">Preparing…</string>
     <string name="support_failed">Could not prepare or share the report. Try copying it.</string>
     <string name="support_preview">Preview</string>
     <string name="support_share">Share report</string>

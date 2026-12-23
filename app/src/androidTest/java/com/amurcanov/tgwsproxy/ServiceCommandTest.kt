@@ -10,6 +10,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.IOException
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 
@@ -21,6 +22,7 @@ class ServiceCommandTest {
     private fun start(port: Int) {
         val intent = Intent(context, ProxyService::class.java)
             .setAction(ProxyService.ACTION_START)
+            .putExtra(ProxyService.EXTRA_BIND_IP, "127.0.0.1")
             .putExtra(ProxyService.EXTRA_PORT, port)
             .putExtra(ProxyService.EXTRA_SECRET_KEY, "0123456789abcdef0123456789abcdef")
             .putExtra(ProxyService.EXTRA_POOL_SIZE, 0)
@@ -32,37 +34,69 @@ class ServiceCommandTest {
         context.startService(Intent(context, ProxyService::class.java).setAction(ProxyService.ACTION_STOP))
     }
 
-    private fun await(condition: () -> Boolean) {
+    private fun await(step: String, condition: () -> Boolean) {
         val deadline = SystemClock.elapsedRealtime() + 15_000
         while (!condition()) {
-            assertTrue("Timed out waiting for service command", SystemClock.elapsedRealtime() < deadline)
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                val events = LogManager.logs.value.asSequence().filter {
+                    it.message.startsWith("ProxyService:") ||
+                        (it.message.startsWith("Rust:") && it.isError)
+                }.toList().takeLast(6).joinToString(" | ") { LogPrivacy.sanitize(it.message).take(180) }
+                throw AssertionError(
+                    "Timeout at $step, running=${ProxyService.isRunning.value}, " +
+                        "verified=${ProxyService.isVerifiedRunning.value}, " +
+                        "state=${ProxyService.connectionState.value}, events=$events"
+                )
+            }
             SystemClock.sleep(50)
         }
     }
 
     private fun listening(port: Int) = try {
-        Socket("127.0.0.1", port).use { it.isConnected }
+        Socket().use {
+            it.connect(InetSocketAddress("127.0.0.1", port), 300)
+            it.isConnected
+        }
     } catch (_: IOException) {
         false
     }
 
-    @Test fun startDeliveredDuringShutdownKeepsNewPort() {
-        val (first, second) = ServerSocket(0).use { one ->
-            ServerSocket(0).use { two -> one.localPort to two.localPort }
+    private fun awaitListener(port: Int) = await("start port=$port") {
+        // isRunning is set before the native bind. Don't race it with outbound ephemeral sockets.
+        ProxyService.isRunning.value && when (ProxyService.connectionState.value) {
+            ConnectionState.READY, ConnectionState.UNVERIFIED, ConnectionState.NO_NETWORK -> listening(port)
+            else -> false
         }
-        try {
-            instrumentation.runOnMainSync { start(first) }
-            await { ProxyService.isRunning.value && listening(first) }
-            // Queue both binder commands before the main thread can finish native shutdown.
-            instrumentation.runOnMainSync {
-                stop()
-                start(second)
+    }
+
+    private fun reservePort() = ServerSocket().apply {
+        reuseAddress = false
+        bind(InetSocketAddress("127.0.0.1", 0))
+    }
+
+    @Test fun startDeliveredDuringShutdownKeepsNewPort() {
+        reservePort().use { reservation ->
+            // Hold the replacement port until the first listener is ready.
+            val second = reservation.localPort
+            val first = reservePort().use { it.localPort }
+            assertTrue(first != second)
+            try {
+                instrumentation.runOnMainSync { start(first) }
+                awaitListener(first)
+                reservation.close()
+                instrumentation.runOnMainSync {
+                    stop()
+                    start(second)
+                }
+                awaitListener(second)
+                assertFalse("Old port $first is still listening after start on $second", listening(first))
+            } finally {
+                reservation.close()
+                instrumentation.runOnMainSync { stop() }
+                await("stop ports=$first,$second") {
+                    !ProxyService.isRunning.value && !listening(first) && !listening(second)
+                }
             }
-            await { ProxyService.isRunning.value && listening(second) }
-            assertFalse(listening(first))
-        } finally {
-            instrumentation.runOnMainSync { stop() }
-            await { !ProxyService.isRunning.value && !listening(first) && !listening(second) }
         }
     }
 

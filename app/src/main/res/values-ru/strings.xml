@@ -29,7 +29,7 @@
     <string name="event_log">Лог событий</string>
     <string name="clear">Очистить</string>
     <string name="info">Информация</string>
-    <string name="update_checking">Проверяем GitHub releases...</string>
+    <string name="update_checking">Проверяем GitHub releases…</string>
     <string name="update_available_on_github">На GitHub доступна версия %1$s</string>
     <string name="update_latest_version">Последняя версия: %1$s</string>
     <string name="update_last_check_failed">Последняя проверка завершилась ошибкой</string>
@@ -37,8 +37,8 @@
     <string name="actions">Действия</string>
     <string name="items_count">%1$d пункта</string>
     <string name="links_count">%1$d ссылки</string>
-    <string name="raise_issue">Поднять вопрос</string>
-    <string name="open_github_issue">Открыть GitHub issue</string>
+    <string name="raise_issue">Сообщить об ошибке</string>
+    <string name="open_github_issue">Открыть GitHub</string>
     <string name="build_report">Собрать отчёт</string>
     <string name="report_subtitle">Android, ABI, настройки, ошибки</string>
     <string name="help">Справка</string>
@@ -59,16 +59,16 @@
     <string name="useful_material_subtitle">Заметки по работе прокси от IMDelewer</string>
     <string name="update_postponed_24h">Обновление отложено на 24 часа.</string>
     <string name="help_auto_dc_title">Авто / Адреса датацентров</string>
-    <string name="help_auto_dc_text">При включенном CloudFlare ручные адреса DC обычно не нужны: прокси использует CF-маршрут. Если CloudFlare выключен, соединение идёт напрямую на Telegram DC, и тогда можно задать адреса вручную. В обычном режиме чаще всего достаточно DC2 и DC4; остальные адреса нужны в основном для ручной настройки и диагностики.</string>
+    <string name="help_auto_dc_text">При включенном Cloudflare ручные адреса DC обычно не нужны: прокси использует CF-маршрут. Если Cloudflare выключен, соединение идёт напрямую на Telegram DC, и тогда можно задать адреса вручную. В обычном режиме чаще всего достаточно DC2 и DC4; остальные адреса нужны в основном для ручной настройки и диагностики.</string>
     <string name="help_cloudflare_text">Этот режим направляет соединение через WebSocket-домены за Cloudflare. На части мобильных сетей он работает стабильнее, но итог зависит от маршрута, DNS и конкретного провайдера. Если на вашей сети подключение стало дольше или менее стабильным, имеет смысл сравнить работу с выключенным CF.</string>
     <string name="help_ws_pool_text">Количество заранее подготовленных WebSocket-соединений. Больший пул может уменьшить задержку при первом подключении и загрузке медиа, но увеличивает число фоновых соединений. Для большинства сценариев достаточно 2-4; повышать значение стоит только если реально видна польза на вашей сети.</string>
     <string name="help_secret_key_text">Специальный 16-байтовый ключ шифрования MTProto. Меняйте его только в случае, если старой ссылкой для подключения завладели посторонние.</string>
     <string name="help_experimental_text">Открывает ручную настройку всех обычных и media-датацентров: DC1, DC3, DC5, DC203 и их media-вариантов. Он нужен для диагностики, тестов и нестандартных маршрутов. Если у вас нет явной задачи под ручную маршрутизацию, лучше держать этот режим выключенным.</string>
     <string name="help_autostart_text">Включает попытку поднять прокси автоматически после перезагрузки устройства. Это удобно, если вы используете локальный прокси постоянно. На некоторых прошивках запуск может произойти не мгновенно: система иногда завершает его только после полной загрузки Android или первого разблокирования.</string>
     <string name="help_slow_connect_title">Если долго подключается</string>
-    <string name="help_slow_connect_text">Если после запуска прокси Telegram долго висит на подключении, это обычно означает неудачный текущий маршрут, а не падение приложения. В такой ситуации полезно быстро перезапустить прокси и сравнить поведение с включенным и выключенным CloudFlare.</string>
+    <string name="help_slow_connect_text">Если после запуска прокси Telegram долго висит на подключении, это обычно означает неудачный текущий маршрут, а не падение приложения. В такой ситуации полезно быстро перезапустить прокси и сравнить поведение с включенным и выключенным Cloudflare.</string>
     <string name="understood">Понятно</string>
-    <string name="hero_description">Локальный MTProto-прокси для Android с прямым маршрутом и Cloudflare-режимом. Удобен для сетей, где Telegram грузится нестабильно или упирается в маршрут.</string>
+    <string name="hero_description">Локальный MTProto-прокси для Android с прямым маршрутом и Cloudflare-режимом. Помогает, если Telegram медленно загружает сообщения и медиа.</string>
     <string name="close">Закрыть</string>
     <string name="update_available_title">Доступно обновление</string>
     <string name="update_notifications_channel">Обновления приложения</string>
@@ -83,7 +83,7 @@
     <string name="nav_proxy">Прокси</string>
     <string name="nav_logs">Логи</string>
     <string name="invalid_port">Неверный порт</string>
-    <string name="notification_starting">Запуск прокси...</string>
+    <string name="notification_starting">Запуск прокси…</string>
     <string name="notification_traffic">Трафик: %1$s · %2$d сесс.</string>
     <string name="notification_channel_name">Фоновый Прокси</string>
     <string name="notification_channel_description">Уведомление о работе прокси-сервера</string>
@@ -107,7 +107,7 @@
     <string name="engine_workers_help">Необязательно. Разделяйте домены пробелами или запятыми.</string>
     <string name="engine_fake_tls">Домен Fake TLS</string>
     <string name="engine_fake_tls_help">Необязательный ASCII-домен. Меняет секрет подключения Telegram.</string>
-    <string name="invalid_network_settings">Проверьте домены и размер буфера (4-4096 КБ).</string>
+    <string name="invalid_network_settings">Проверьте домены и размер буфера (4–4096 КБ).</string>
     <string name="engine_advanced">Дополнительные настройки</string>
     <string name="engine_test_dc">Тестовые датацентры Telegram</string>
     <string name="engine_proxy_protocol">Требовать PROXY protocol v1</string>
@@ -127,7 +127,7 @@
     <string name="support_report">Диагностический отчёт</string>
     <string name="support_report_help">Воспроизведите проблему, опишите её и сформируйте отчёт. Проверьте предпросмотр перед отправкой TXT-файла. Типовые секреты, ссылки и адреса удаляются. Автоматической отправки нет.</string>
     <string name="support_description">Что произошло и когда? (необязательно)</string>
-    <string name="support_preparing">Подготовка...</string>
+    <string name="support_preparing">Подготовка…</string>
     <string name="support_failed">Не удалось подготовить или отправить отчёт. Попробуйте скопировать его.</string>
     <string name="support_preview">Предпросмотр</string>
     <string name="support_share">Поделиться отчётом</string>

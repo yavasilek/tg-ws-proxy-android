@@ -40,7 +40,7 @@ class NetworkMonitor(context: Context, private val changed: (NetworkSnapshot) ->
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
             val snapshot = NetworkSnapshot(network.toString(),
                 caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                Build.VERSION.SDK_INT >= 23 && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
             handler.post {
                 if (registered && current == network) {
                     latest = snapshot

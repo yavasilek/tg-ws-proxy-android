@@ -4,7 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.Signature
-import android.net.Uri
+import androidx.core.net.toUri
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
@@ -164,7 +164,7 @@ private fun checkUpdatePackage(context: Context, file: File, tag: String) {
 
 internal fun updateInstallPermission(context: Context): Intent? {
     if (Build.VERSION.SDK_INT < 26 || context.packageManager.canRequestPackageInstalls()) return null
-    return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+    return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri())
 }
 
 internal fun openUpdateInstaller(context: Context, apk: File) {

@@ -4,7 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import android.os.PersistableBundle
 import android.text.format.DateUtils
@@ -21,6 +21,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -128,6 +129,7 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit, onAp
             else -> colors.onSurface
         }, label = "connection_status"
     )
+    val mutedLogo = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.1f) }) }
     val logoScale = animateFloatAsState(if (active) 1f else 0.90f, label = "logo_scale")
     var choosingClient by remember { mutableStateOf(false) }
 
@@ -138,10 +140,11 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit, onAp
                 style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             AppearanceButton(onAppearance)
         }
-        AppSectionCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        AppSectionCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                IconButton(onClick = toggle, modifier = Modifier.size(104.dp)) {
+                IconButton(onClick = toggle, modifier = Modifier.size(92.dp)) {
                     Image(
                         painter = painterResource(R.drawable.ic_telegram_logo),
                         contentDescription = actionText,
@@ -149,8 +152,8 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit, onAp
                             scaleX = logoScale.value
                             scaleY = logoScale.value
                         },
-                        colorFilter = if (isVerifiedRunning) null else ColorFilter.tint(colors.onSurfaceVariant),
-                        alpha = if (active) 1f else 0.52f
+                        colorFilter = if (isVerifiedRunning) null else mutedLogo,
+                        alpha = if (active) 1f else 0.82f
                     )
                 }
                 Text(
@@ -213,13 +216,13 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit, onAp
                     ) {
                         Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.copy_link), textAlign = TextAlign.Center)
+                        Text(stringResource(R.string.copy_link), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(enabled = isRunning && proxyUrl != null,
                         onClick = { confirmExternalLink = true }, modifier = Modifier.weight(1f)) {
                         Icon(Icons.AutoMirrored.Filled.OpenInNew, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.proxy_external_open), textAlign = TextAlign.Center)
+                        Text(stringResource(R.string.proxy_external_open), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -267,7 +270,7 @@ private val telegramPackages = listOf(
 private suspend fun applyToTelegramPackages(context: Context, url: String) {
     // Resolve the URL without the key. Only pass the full link to a selected Telegram client.
     val packages = withContext(Dispatchers.IO) {
-        val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/proxy"))
+        val probe = Intent(Intent.ACTION_VIEW, "https://t.me/proxy".toUri())
         @Suppress("DEPRECATION")
         context.packageManager.queryIntentActivities(probe, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
             .map { it.activityInfo.packageName }.toSet().intersect(telegramPackages.toSet())
@@ -277,7 +280,7 @@ private suspend fun applyToTelegramPackages(context: Context, url: String) {
         return
     }
     if (!ProxyService.isRunning.value) return
-    val intents = packages.map { Intent(Intent.ACTION_VIEW, Uri.parse(url)).setPackage(it) }
+    val intents = packages.map { Intent(Intent.ACTION_VIEW, url.toUri()).setPackage(it) }
     val target = if (intents.size == 1) intents.first() else
         Intent.createChooser(intents.first(), context.getString(R.string.choose_client)).apply {
             putExtra(Intent.EXTRA_INITIAL_INTENTS, intents.drop(1).toTypedArray())

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ActivityNotFoundException
 import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
@@ -49,7 +50,7 @@ import kotlinx.coroutines.launch
 
 fun openTelegram(context: Context, url: String) {
     try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri())
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
     } catch (error: RuntimeException) {
@@ -318,7 +319,7 @@ fun SettingsTab(settingsStore: SettingsStore, onAppearance: () -> Unit) {
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        "CloudFlare CDN",
+                        "Cloudflare CDN",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold
