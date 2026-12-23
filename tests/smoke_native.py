@@ -41,6 +41,32 @@ def stats(lib):
         lib.FreeString(result)
 
 
+def drain_logs(lib):
+    result = lib.DrainLogs()
+    try:
+        return ctypes.string_at(result).decode()
+    finally:
+        lib.FreeString(result)
+
+
+def check_private_journal(lib, port, secret):
+    lib.SetProxyProtocol(1)
+    assert lib.StartProxy(b"127.0.0.1", port, b"", secret, 1) == 0
+    try:
+        drain_logs(lib)
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+            client.sendall(b"PROXY TCP4 192.0.2.127 198.51.100.2 40000 1443\r\n")
+            client.shutdown(socket.SHUT_WR)
+            assert client.recv(1) == b""
+        journal = drain_logs(lib)
+        assert "client-1" in journal and "PROXY header accepted" in journal, journal
+        assert "192.0.2.127" not in journal and "198.51.100.2" not in journal
+        assert secret.decode() not in journal
+    finally:
+        assert lib.StopProxy() == 0
+        lib.SetProxyProtocol(0)
+
+
 def check_network_refresh(lib, port):
     address = ("127.0.0.1", port)
     sampled = Event()
@@ -90,6 +116,9 @@ def main():
     lib.RefreshProxyNetwork.argtypes = []
     lib.RefreshProxyNetwork.restype = ctypes.c_int
     lib.GetStats.restype = ctypes.c_void_p
+    lib.DrainLogs.restype = ctypes.c_void_p
+    lib.SetProxyProtocol.argtypes = [ctypes.c_int]
+    lib.SetProxyProtocol.restype = None
     lib.BeginConnectionCheck.argtypes = [ctypes.c_int]
     lib.BeginConnectionCheck.restype = ctypes.c_int64
     lib.ReadConnectionCheck.argtypes = [ctypes.c_int64]
@@ -136,7 +165,8 @@ def main():
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind(("127.0.0.1", port))
         assert stats(lib)["active"] == "0"
-    print("Native ABI smoke: occupied port, diagnostics, listener during network refresh and 5 start/stop cycles passed")
+    check_private_journal(lib, port, secret)
+    print("Native ABI smoke: occupied port, diagnostics, network refresh, 5 start/stop cycles and private journal passed")
 
 
 if __name__ == "__main__":

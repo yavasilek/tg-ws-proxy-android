@@ -198,6 +198,28 @@ pub(crate) fn clear_doh_cache() {
     DOH_CACHE.write().clear();
 }
 
+// DNS replies are small. Bound the actual bytes received even for chunked responses.
+const MAX_DOH_RESPONSE: usize = 64 * 1024;
+
+async fn read_doh_answer(mut response: reqwest::Response) -> Option<String> {
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > MAX_DOH_RESPONSE - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<DohResponse>(&body)
+        .ok()?
+        .answer
+        .into_iter()
+        .find(|answer| answer.type_ == 1 && answer.data.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(|answer| answer.data)
+}
+
 pub async fn resolve_doh(domain: &str) -> Option<String> {
     if let Some((ip, exp)) = DOH_CACHE.read().get(domain).cloned() {
         if Instant::now() < exp {
@@ -232,12 +254,8 @@ pub async fn resolve_doh(domain: &str) -> Option<String> {
                 .header("Accept", "application/dns-json")
                 .send()
                 .await
-                .ok()?
-                .error_for_status()
                 .ok()?;
-            response.json::<DohResponse>().await.ok()?.answer.into_iter()
-                .find(|answer| answer.type_ == 1 && answer.data.parse::<std::net::Ipv4Addr>().is_ok())
-                .map(|answer| answer.data)
+            read_doh_answer(response).await
         });
     }
 
@@ -553,6 +571,25 @@ pub fn set_active_domain_and_save(_chosen: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn doh_bounds_the_body_and_selects_only_ipv4_records_from_successful_replies() {
+        let answer = br#"{"Answer":[{"type":5,"data":"alias.example"},{"type":1,"data":"192.0.2.8"}]}"#;
+        let response = |status, size| {
+            let mut bytes = answer.to_vec();
+            bytes.resize(size, b' ');
+            http::Response::builder()
+                .status(status)
+                .body(bytes)
+                .unwrap()
+                .into()
+        };
+        let valid = read_doh_answer(response(200, MAX_DOH_RESPONSE)).await;
+        assert_eq!(valid.as_deref(), Some("192.0.2.8"));
+        assert_eq!(read_doh_answer(response(200, MAX_DOH_RESPONSE + 1)).await, None);
+        assert_eq!(read_doh_answer(response(302, answer.len())).await, None);
+        assert_eq!(read_doh_answer(response(200, 6)).await, None);
+    }
 
     #[test]
     fn retry_after_supports_seconds_and_http_dates() {

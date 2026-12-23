@@ -10,16 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_PORT: u16 = 1443;
 pub const TCP_NODELAY: bool = true;
-pub const DEFAULT_RECV_BUF: usize = 256 * 1024;
-pub const DEFAULT_SEND_BUF: usize = 256 * 1024;
 pub const DEFAULT_POOL_SZ: i32 = 4;
-
-// proxy/tg_ws_proxy.py: IP_FAIL_COOLDOWN / DC_FAIL_COOLDOWN / WS_FAIL_TIMEOUT
-pub const IP_FAIL_COOLDOWN: f64 = 3600.0;
-pub const DC_FAIL_COOLDOWN: f64 = 60.0;
-pub const WS_FAIL_TIMEOUT: f64 = 2.0;
-// Прямой WS-коннект при отсутствии cooldown — 5.0 как в оригинале.
-pub const WS_DIRECT_TIMEOUT: f64 = 5.0;
 
 // proxy/utils.py — MTProto handshake layout
 pub const HANDSHAKE_LEN: usize = 64;
@@ -41,8 +32,6 @@ pub const PROTO_PADDED_INTERMEDIATE_INT: u32 = 0xDDDDDDDD;
 // proxy/utils.py — зарезервированные префиксы relay_init
 pub const RESERVED_FIRST_BYTE: u8 = 0xEF;
 
-pub const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(120);
-pub const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WS_BRIDGE_CHUNK_SIZE: usize = 64 * 1024;
@@ -71,8 +60,6 @@ pub const CFPROXY_429_COOLDOWN: Duration = Duration::from_secs(45);
 pub const CFPROXY_429_MAX_COOLDOWN: Duration = Duration::from_secs(300);
 pub const CFPROXY_GLOBAL_PARALLEL: usize = 4;
 
-pub static RECV_BUF: AtomicI32 = AtomicI32::new(DEFAULT_RECV_BUF as i32);
-pub static SEND_BUF: AtomicI32 = AtomicI32::new(DEFAULT_SEND_BUF as i32);
 pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(256 * 1024);
 pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
 pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
@@ -183,43 +170,7 @@ pub static DC_OVERRIDES: Lazy<HashMap<i32, i32>> = Lazy::new(|| {
     m
 });
 
-// Ключ состояния DC: (dc, is_media, is_test) — аналог строки
-// f'{dc}{"t" if is_test else ""}{"m" if is_media else ""}' из оригинала.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct DcKey {
-    pub dc: i32,
-    pub is_media: i32,
-    pub is_test: i32,
-}
-
-impl DcKey {
-    pub fn new(dc: i32, is_media: bool, is_test: bool) -> Self {
-        DcKey {
-            dc,
-            is_media: if is_media { 1 } else { 0 },
-            is_test: if is_test { 1 } else { 0 },
-        }
-    }
-
-    pub fn as_str_key(&self) -> String {
-        format!(
-            "{}{}{}",
-            self.dc,
-            if self.is_test != 0 { "t" } else { "" },
-            if self.is_media != 0 { "m" } else { "" }
-        )
-    }
-}
-
-// Global state — proxy/tg_ws_proxy.py: ws_blacklist / dc_fail_until / ip_fail_until
 pub static DC_OPT: Lazy<RwLock<HashMap<i32, String>>> = Lazy::new(|| RwLock::new(HashMap::new()));
-pub static WS_BLACKLIST: Lazy<RwLock<HashMap<DcKey, bool>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
-pub static DC_FAIL_UNTIL: Lazy<RwLock<HashMap<DcKey, f64>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
-pub static IP_FAIL_UNTIL: Lazy<RwLock<HashMap<String, f64>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
-
 pub static ZERO64: [u8; 64] = [0u8; 64];
 
 // ---------------------------------------------------------------------------
@@ -277,17 +228,15 @@ pub fn normalize_domain_pool(domains: &[String]) -> Vec<String> {
 pub fn coerce_domain_list_str(value: &str) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut result = Vec::new();
-    for item in value.replace(',', " ").replace(';', " ").split_whitespace() {
+    for item in value.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
         let item = item.trim();
         if item.is_empty() {
             continue;
         }
         let key = item.to_lowercase();
-        if seen.contains(&key) {
-            continue;
+        if seen.insert(key) {
+            result.push(item.to_string());
         }
-        seen.insert(key);
-        result.push(item.to_string());
     }
     result
 }
@@ -519,34 +468,9 @@ pub fn human_bytes(n: i64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Logger (Android log + stderr, 1-в-1 префиксы)
+// Android consumes the in-process journal through DrainLogs. Do not duplicate
+// connection metadata or verbose diagnostics in logcat or Android's stderr.
 // ---------------------------------------------------------------------------
-
-#[cfg(target_os = "android")]
-fn android_log_line(line: &str) {
-    use std::ffi::CString;
-    unsafe extern "C" {
-        fn __android_log_print(prio: i32, tag: *const i8, fmt: *const i8, ...) -> i32;
-    }
-    const ANDROID_LOG_INFO: i32 = 4;
-    if let (Ok(tag), Ok(fmt), Ok(msg)) = (
-        CString::new("TgWsProxy"),
-        CString::new("%s"),
-        CString::new(line),
-    ) {
-        unsafe {
-            __android_log_print(
-                ANDROID_LOG_INFO,
-                tag.as_ptr() as *const i8,
-                fmt.as_ptr() as *const i8,
-                msg.as_ptr() as *const i8,
-            );
-        }
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn android_log_line(_line: &str) {}
 
 // Цензура доменов в логах — аналог DomainCensorFilter из proxy/utils.py:
 // telegram.org и *.telegram.org не маскируем, остальное частично маскируем.
@@ -627,8 +551,8 @@ fn emit(prefix: &str, msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default().as_millis() as u64;
     NATIVE_LOGS.lock().push(timestamp, &line);
-    eprintln!("{}", line);
-    android_log_line(&line);
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{line}");
 }
 
 pub fn log_info(msg: &str) {
@@ -664,11 +588,24 @@ impl NativeLogBuffer {
 static NATIVE_LOGS: Lazy<parking_lot::Mutex<NativeLogBuffer>> =
     Lazy::new(|| parking_lot::Mutex::new(NativeLogBuffer::default()));
 
-pub fn drain_logs() -> String { NATIVE_LOGS.lock().drain() }
+pub fn drain_logs() -> String {
+    // Release the writer lock before encoding up to 512 messages as JSON.
+    let mut batch = std::mem::take(&mut *NATIVE_LOGS.lock());
+    batch.drain()
+}
 
 #[cfg(test)]
 mod log_buffer_tests {
     use super::NativeLogBuffer;
+
+    #[test]
+    fn debug_arguments_are_lazy_when_verbose_logging_is_off() {
+        assert!(!super::LOG_VERBOSE.load(std::sync::atomic::Ordering::Relaxed));
+        let evaluated = std::cell::Cell::new(false);
+        crate::ldebug!("deferred {:?}", evaluated.set(true));
+        assert!(!evaluated.get());
+    }
+
     #[test]
     fn bounded_log_transport_preserves_order_reports_loss_and_drains_once() {
         let mut buffer = NativeLogBuffer::default();
@@ -702,7 +639,13 @@ macro_rules! lwarn  { ($($a:tt)*) => { $crate::config::log_warn(&format!($($a)*)
 #[macro_export]
 macro_rules! lerror { ($($a:tt)*) => { $crate::config::log_error(&format!($($a)*)) }; }
 #[macro_export]
-macro_rules! ldebug { ($($a:tt)*) => { $crate::config::log_debug(&format!($($a)*)) }; }
+macro_rules! ldebug {
+    ($($a:tt)*) => {
+        if $crate::config::LOG_VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
+            $crate::config::log_debug(&format!($($a)*))
+        }
+    };
+}
 
 pub fn init_logging(verbose: bool) {
     LOG_VERBOSE.store(verbose, Ordering::Relaxed);

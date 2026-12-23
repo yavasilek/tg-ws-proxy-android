@@ -33,14 +33,10 @@ h2 = "0.4"
 http = "1"
 httpdate = "1"
 
-# HTTP-клиент для DoH/GitHub без TLS-дублирования: используем reqwest на rustls
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "blocking", "http2", "stream"] }
+# Async DoH only. The response body is bounded before JSON decoding.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-
-[target.'cfg(target_os = "android")'.dependencies]
-android_logger = "0.14"
-log = "0.4"
 
 [profile.release]
 opt-level = "s"

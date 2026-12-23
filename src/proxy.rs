@@ -33,6 +33,7 @@ static TCP_BACKOFF: once_cell::sync::Lazy<parking_lot::Mutex<HashMap<(String, u1
     once_cell::sync::Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 struct TcpAttempt {
     key: (String, u16),
+    succeeded: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,7 +55,10 @@ impl TcpAttempt {
             return Err(TcpSetupError::Unavailable);
         }
         state.connecting = true;
-        Ok(Self { key })
+        Ok(Self {
+            key,
+            succeeded: false,
+        })
     }
     fn failed(&self) {
         let mut states = TCP_BACKOFF.lock();
@@ -63,13 +67,19 @@ impl TcpAttempt {
         let delay = (30.0 * 2u32.pow((state.failures - 1).min(7)) as f64).min(3600.0);
         state.retry_after = now_monotonic() + delay;
     }
-    fn success(&self) {
-        TCP_BACKOFF.lock().remove(&self.key);
+    fn success(mut self) {
+        self.succeeded = true;
     }
 }
+
 impl Drop for TcpAttempt {
     fn drop(&mut self) {
-        if let Some(state) = TCP_BACKOFF.lock().get_mut(&self.key) {
+        // Release the claim in one critical section. A successful attempt
+        // must never clear the connecting flag of a later owner of this key.
+        let mut states = TCP_BACKOFF.lock();
+        if self.succeeded {
+            states.remove(&self.key);
+        } else if let Some(state) = states.get_mut(&self.key) {
             state.connecting = false;
         }
     }
@@ -1242,40 +1252,8 @@ pub async fn bridge_ws<R, W>(
     ws.close().await;
 }
 
-/// Совместимость: bridge по TcpStream (разрезаем внутри).
-pub async fn bridge_ws_stream(
-    conn: TcpStream,
-    ws: RawWebSocket,
-    label: String,
-    dc: i32,
-    is_media: bool,
-    splitter: Option<MsgSplitter>,
-    clt_dec: TrackedStream,
-    clt_enc: TrackedStream,
-    tg_enc: TrackedStream,
-    tg_dec: TrackedStream,
-    cancel_token: CancellationToken,
-) {
-    let (conn_read, conn_write) = tokio::io::split(conn);
-    bridge_ws(
-        conn_read,
-        conn_write,
-        ws,
-        label,
-        dc,
-        is_media,
-        splitter,
-        clt_dec,
-        clt_enc,
-        tg_enc,
-        tg_dec,
-        cancel_token,
-    )
-    .await;
-}
-
 // ---------------------------------------------------------------------------
-// Bridge TCP — generic core + wrapper.
+// Bridge TCP
 // ---------------------------------------------------------------------------
 
 pub async fn bridge_tcp<CR, CW>(
@@ -1350,29 +1328,6 @@ pub async fn bridge_tcp<CR, CW>(
     };
 
     tokio::join!(up, down);
-}
-
-pub async fn bridge_tcp_stream(
-    client: TcpStream,
-    remote: TcpStream,
-    clt_dec: TrackedStream,
-    clt_enc: TrackedStream,
-    tg_enc: TrackedStream,
-    tg_dec: TrackedStream,
-    cancel_token: CancellationToken,
-) {
-    let (c_read, c_write) = tokio::io::split(client);
-    bridge_tcp(
-        c_read,
-        c_write,
-        remote,
-        clt_dec,
-        clt_enc,
-        tg_enc,
-        tg_dec,
-        cancel_token,
-    )
-    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1789,30 +1744,25 @@ async fn drain_bad_handshake<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io
     Ok(())
 }
 
-async fn read_proxy_protocol_line(conn: &mut TcpStream) -> Option<String> {
-    let mut line = Vec::with_capacity(108);
-    let mut byte = [0u8; 1];
-    let res = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let n = conn.read(&mut byte).await.map_err(|_| ())?;
-            if n == 0 {
-                return Err(());
-            }
-            line.push(byte[0]);
-            if byte[0] == b'\n' {
-                break;
-            }
-            if line.len() > 108 {
-                break;
+const PROXY_HEADER_LIMIT: usize = 108;
+
+async fn read_proxy_protocol_line<R: AsyncReadExt + Unpin>(conn: &mut R) -> bool {
+    // Only consume the line. Client-supplied addresses and free text must
+    // never be copied into the journal, even when verbose logging is enabled.
+    let read_line = async {
+        let mut header = [0u8; PROXY_HEADER_LIMIT];
+        for i in 0..header.len() {
+            match conn.read_u8().await {
+                Ok(b'\n') => return header[..i].starts_with(b"PROXY "),
+                Ok(byte) => header[i] = byte,
+                Err(_) => return false,
             }
         }
-        Ok::<(), ()>(())
-    })
-    .await;
-    match res {
-        Ok(Ok(())) => Some(String::from_utf8_lossy(&line).to_string()),
-        _ => None,
-    }
+        false
+    };
+    tokio::time::timeout(Duration::from_secs(10), read_line)
+        .await
+        .unwrap_or(false)
 }
 
 pub async fn handle_client(
@@ -1820,7 +1770,7 @@ pub async fn handle_client(
     mut conn: TcpStream,
     cancel_token: CancellationToken,
 ) {
-    STATS.connections_total.fetch_add(1, Ordering::Relaxed);
+    let id = STATS.connections_total.fetch_add(1, Ordering::Relaxed) + 1;
     STATS.connections_active.fetch_add(1, Ordering::Relaxed);
     struct ActiveGuard;
     impl Drop for ActiveGuard {
@@ -1832,12 +1782,7 @@ pub async fn handle_client(
     }
     let _guard = ActiveGuard;
 
-    let peer = conn
-        .peer_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-    let mut label = peer;
-
+    let label = format!("client-{id}");
     let _ = conn.set_nodelay(true);
 
     let current_secret = PROXY_SECRET.read().clone();
@@ -1845,28 +1790,11 @@ pub async fn handle_client(
 
     // PROXY protocol (proxy_config.proxy_protocol в оригинале).
     if PROXY_PROTOCOL.load(Ordering::Relaxed) {
-        match read_proxy_protocol_line(&mut conn).await {
-            Some(line) => {
-                let text = line.trim().to_string();
-                if text.starts_with("PROXY ") {
-                    let parts: Vec<&str> = text.split_whitespace().collect();
-                    if parts.len() >= 6 {
-                        label = format!("{}:{}", parts[2], parts[4]);
-                    }
-                    ldebug!("[{}] PROXY protocol: {}", label, text);
-                } else {
-                    ldebug!(
-                        "[{}] expected PROXY header, got: {:?}",
-                        label,
-                        &text[..text.len().min(60)]
-                    );
-                }
-            }
-            None => {
-                ldebug!("[{}] disconnected during PROXY header", label);
-                return;
-            }
+        if !read_proxy_protocol_line(&mut conn).await {
+            ldebug!("[{}] invalid or incomplete PROXY header", label);
+            return;
         }
+        ldebug!("[{}] PROXY header accepted", label);
     }
 
     // FakeTLS (ee-secret): первый байт решает всё — как _read_client_init.
@@ -2125,47 +2053,13 @@ async fn serve_core<R, W>(
     .await;
 }
 
-// connectDirectWS — прямой перебор доменов (тихий, для retry-пути).
-pub async fn connect_direct_ws(
-    target: &str,
-    domains: &[String],
-    timeout: f64,
-    ws_path: &str,
-) -> (Option<RawWebSocket>, bool, bool) {
-    if domains.is_empty() {
-        return (None, false, false);
-    }
-    let mut ws_failed_redirect = false;
-    let mut all_redirects = true;
-
-    for dom in domains {
-        match ws_connect_full_opts(target, dom, ws_path, timeout, None, None).await {
-            Ok(ws) => return (Some(ws), ws_failed_redirect, false),
-            Err(WsError::Handshake(h)) => {
-                STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
-                if h.is_redirect() {
-                    ws_failed_redirect = true;
-                } else {
-                    all_redirects = false;
-                }
-            }
-            Err(WsError::Timeout) => {
-                // Как в оригинале: таймаут прерывает перебор, all_redirects не трогаем.
-                STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
-                break;
-            }
-            Err(_) => {
-                STATS.ws_errors.fetch_add(1, Ordering::Relaxed);
-                all_redirects = false;
-            }
-        }
-    }
-    (None, ws_failed_redirect, all_redirects)
-}
-
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
+
+// Bound task count and socket buffers on mobile. The kernel backlog absorbs
+// short bursts while cancellation, refresh and completed tasks remain polled.
+const MAX_CLIENTS: usize = 128;
 
 pub(crate) async fn run_proxy(
     current_network: Arc<parking_lot::Mutex<ProxyNetwork>>,
@@ -2225,6 +2119,7 @@ pub(crate) async fn run_proxy(
     let cancel_stats = cancel_root.clone();
     background.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
             tokio::select! {
@@ -2259,9 +2154,6 @@ pub(crate) async fn run_proxy(
 
                 crate::cfproxy::clear_doh_cache();
                 TCP_BACKOFF.lock().clear();
-                WS_BLACKLIST.write().clear();
-                DC_FAIL_UNTIL.write().clear();
-                IP_FAIL_UNTIL.write().clear();
                 set_ws_pool_fronting_first(false);
                 STATS.clear_upstream_route();
 
@@ -2273,7 +2165,7 @@ pub(crate) async fn run_proxy(
                 let _ = complete.send(());
             }
             _=clients.join_next(),if !clients.is_empty()=>{},
-            accept = listener.accept() => {
+            accept = listener.accept(), if clients.len() < MAX_CLIENTS => {
                 match accept {
                     Ok((conn, _)) => {
                         let p = network.pools.clone();
@@ -2443,6 +2335,25 @@ mod fallback_regression_tests {
     }
 
     #[tokio::test]
+    async fn proxy_header_is_bounded_and_does_not_consume_the_handshake() {
+        let mut reader = &b"PROXY UNKNOWN\r\nhandshake"[..];
+        assert!(read_proxy_protocol_line(&mut reader).await);
+        assert_eq!(reader, b"handshake");
+
+        let mut exact = b"PROXY UNKNOWN ".to_vec();
+        exact.resize(PROXY_HEADER_LIMIT - 1, b'x');
+        exact.push(b'\n');
+        assert!(read_proxy_protocol_line(&mut exact.as_slice()).await);
+        exact.insert(14, b'x');
+        assert!(!read_proxy_protocol_line(&mut exact.as_slice()).await);
+
+        let mut truncated = &b"PROXY UNKNOWN"[..];
+        assert!(!read_proxy_protocol_line(&mut truncated).await);
+        let mut other = &b"invalid header\n"[..];
+        assert!(!read_proxy_protocol_line(&mut other).await);
+    }
+
+    #[tokio::test]
     async fn invalid_handshake_drain_stops_at_byte_limit_and_handles_eof() {
         let bytes = vec![0u8; BAD_HANDSHAKE_DRAIN_LIMIT + 10];
         let mut reader = bytes.as_slice();
@@ -2470,8 +2381,14 @@ mod fallback_regression_tests {
         drop(state);
         TCP_BACKOFF.lock().remove(&key);
         drop(TcpAttempt::begin(dst, 443).unwrap());
-        assert!(TcpAttempt::begin(dst, 443).is_ok());
-        TCP_BACKOFF.lock().remove(&key);
+        TcpAttempt::begin(dst, 443).unwrap().success();
+        assert!(!TCP_BACKOFF.lock().contains_key(&key));
+        let next = TcpAttempt::begin(dst, 443).unwrap();
+        assert!(matches!(
+            TcpAttempt::begin(dst, 443),
+            Err(TcpSetupError::AlreadyConnecting)
+        ));
+        next.success();
     }
     #[test]
     fn empty_android_override_uses_upstream_default_redirects() {

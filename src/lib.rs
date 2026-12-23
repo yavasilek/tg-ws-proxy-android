@@ -107,7 +107,7 @@ pub unsafe extern "C" fn StartProxy(
     if secret_str.len() != 32 || hex::decode(&secret_str).is_err() {
         return -2;
     }
-    *PROXY_SECRET.write() = secret_str.clone();
+    *PROXY_SECRET.write() = secret_str;
 
     STATS.reset();
     cfproxy::init_cfproxy_domains();
@@ -124,14 +124,12 @@ pub unsafe extern "C" fn StartProxy(
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), std::io::ErrorKind>>();
 
     let network_task = network.clone();
-    let host_task = host.clone();
-    let map_task = dc_opt_map.clone();
     let cancel_root = cancel_tasks.clone();
     let accepting_task = accepting.clone();
 
     let handle = rt.spawn(async move {
         // Предварительный bind для сигнала готовности
-        let addr = format!("{}:{}", host_task, go_port);
+        let addr = format!("{host}:{go_port}");
         match tokio::net::TcpListener::bind(&addr).await {
             Ok(listener) => {
                 // Android drains the startup journal as soon as StartProxy returns.
@@ -139,7 +137,7 @@ pub unsafe extern "C" fn StartProxy(
                 let _ = tx.send(Ok(()));
                 if let Err(e) = run_proxy(
                     network_task,
-                    map_task,
+                    dc_opt_map,
                     cancel_root,
                     listener,
                     accepting_task,
@@ -380,9 +378,6 @@ pub extern "C" fn StopProxy() -> c_int {
     });
 
     STATS.reset();
-    WS_BLACKLIST.write().clear();
-    DC_FAIL_UNTIL.write().clear();
-    IP_FAIL_UNTIL.write().clear();
     cfproxy::clear_doh_cache();
     cfproxy::clear_cfproxy_429_cooldowns();
     proxy::set_ws_pool_fronting_first(false);
@@ -394,29 +389,13 @@ pub extern "C" fn StopProxy() -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn SetPoolSize(size: c_int) {
     // Оригинал: pool_size = max(0, N); 0 отключает преконнект пула.
-    let mut n = size;
-    if n < 0 {
-        n = 0;
-    }
-    if n > 16 {
-        n = 16;
-    }
-    POOL_SIZE.store(n, Ordering::Relaxed);
+    POOL_SIZE.store(size.clamp(0, 16), Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn SetBufferSizeKb(kb: c_int) {
     // proxy --buf-kb: размер SO_RCVBUF/SO_SNDBUF, минимум 4KB.
-    let mut n = kb;
-    if n < 4 {
-        n = 4;
-    }
-    if n > 4096 {
-        n = 4096;
-    }
-    BUFFER_SIZE.store(n * 1024, Ordering::Relaxed);
-    RECV_BUF.store(n * 1024, Ordering::Relaxed);
-    SEND_BUF.store(n * 1024, Ordering::Relaxed);
+    BUFFER_SIZE.store(kb.clamp(4, 4096) * 1024, Ordering::Relaxed);
 }
 
 /// Retained for older JNA bindings. Relay lists no longer use a writable cache.
