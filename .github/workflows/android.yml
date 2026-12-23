@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - run: cargo fmt --check
       - run: cargo test --locked --lib
       - run: cargo build --locked --lib
       - run: python3 tests/smoke_native.py target/debug/libtgwsproxy.so
@@ -73,8 +74,10 @@ jobs:
           mkdir -p app/src/main/jniLibs/{arm64-v8a,armeabi-v7a}
           cp target/aarch64-linux-android/release/libtgwsproxy.so app/src/main/jniLibs/arm64-v8a/
           cp target/armv7-linux-androideabi/release/libtgwsproxy.so app/src/main/jniLibs/armeabi-v7a/
-      - name: Build universal debug APK
-        run: bash gradlew :app:assembleUniversalDebug --no-daemon --console=plain
+      - name: Check Android tests and lint, build universal debug APK
+        run: >-
+          bash gradlew :app:compileEmulatorDebugAndroidTestKotlin
+          :app:lintUniversalRelease :app:assembleUniversalDebug --no-daemon --console=plain
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: tg-ws-proxy-android-debug

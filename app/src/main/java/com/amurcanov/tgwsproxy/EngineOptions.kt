@@ -22,7 +22,7 @@ data class EngineOptions(
     fun supportsCfPort80Fallback(cfEnabled: Boolean): Boolean =
         (cfEnabled || workers.isNotBlank()) && !noSecure && !testDc
 
-    fun invalidWorkers(): Boolean = workers.split(Regex("[,;\\s]+"))
+    fun invalidWorkers(): Boolean = workers.split(workerSeparators)
         .filter { it.isNotBlank() }.any { !isDomain(it) }
 
     fun invalidFakeTls(): Boolean = fakeTls.isNotBlank() && !isDomain(fakeTls.trim())
@@ -30,6 +30,7 @@ data class EngineOptions(
     fun isValid(): Boolean = bufferKb in 4..4096 && !invalidWorkers() && !invalidFakeTls()
 
     companion object {
+        private val workerSeparators = Regex("[,;\\s]+")
         private fun isDomain(value: String): Boolean = value.length in 4..253 && value.split('.').let { labels ->
             labels.size >= 2 && labels.all { label ->
                 label.length in 1..63 && label.first() != '-' && label.last() != '-' &&

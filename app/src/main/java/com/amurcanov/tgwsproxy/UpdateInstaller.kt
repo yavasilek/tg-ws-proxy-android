@@ -15,6 +15,7 @@ import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,14 +32,19 @@ internal suspend fun downloadUpdate(
     release: AppReleaseInfo,
     onProgress: (Int) -> Unit
 ): File = downloadLock.withLock {
+    require(release.isValidUpdate())
     withContext(Dispatchers.IO) {
-        val folder = File(context.cacheDir, "updates").apply { mkdirs() }
+        val folder = File(context.cacheDir, "updates")
+        check(folder.isDirectory || folder.mkdirs())
         val partial = File(context.cacheDir, "update-download.apk")
         val apk = File(folder, "update.apk")
         val digest = MessageDigest.getInstance("SHA-256")
         try {
             val connection = openDownload(URL(release.apkUrl))
             try {
+                ensureActive()
+                val contentLength = connection.contentLength
+                check(contentLength < 0 || contentLength.toLong() == release.size)
                 connection.inputStream.use { input ->
                     partial.outputStream().buffered().use { output ->
                         val buffer = ByteArray(64 * 1024)
@@ -52,7 +58,8 @@ internal suspend fun downloadUpdate(
                             check(total <= release.size)
                             digest.update(buffer, 0, count)
                             output.write(buffer, 0, count)
-                            val progress = (total * 100 / release.size).toInt()
+                            // The last percent includes digest, package and signer verification.
+                            val progress = (total * 100 / release.size).coerceAtMost(99L).toInt()
                             if (progress != lastProgress) {
                                 lastProgress = progress
                                 withContext(Dispatchers.Main) { onProgress(progress) }
@@ -64,9 +71,12 @@ internal suspend fun downloadUpdate(
             } finally {
                 connection.disconnect()
             }
+            ensureActive()
             check(digest.digest().joinToString("") { "%02x".format(it) } == release.sha256)
             checkUpdatePackage(context, partial, release.versionTag)
+            ensureActive()
             check(partial.renameTo(apk))
+            withContext(Dispatchers.Main) { onProgress(100) }
             apk
         } finally {
             partial.delete()
@@ -74,16 +84,20 @@ internal suspend fun downloadUpdate(
     }
 }
 
-private fun openDownload(start: URL): HttpsURLConnection {
+internal fun URL.isUpdateDownloadUrl(): Boolean =
+    protocol == "https" && host in downloadHosts && userInfo == null && (port == -1 || port == 443)
+
+private suspend fun openDownload(start: URL): HttpsURLConnection {
     var url = start
     repeat(5) {
-        check(url.protocol == "https" && url.host in downloadHosts && url.userInfo == null &&
-            url.port in setOf(-1, 443))
+        currentCoroutineContext().ensureActive()
+        check(url.isUpdateDownloadUrl())
         val connection = url.openConnection() as HttpsURLConnection
         connection.instanceFollowRedirects = false
         connection.connectTimeout = 12_000
         connection.readTimeout = 15_000
         connection.useCaches = false
+        connection.setRequestProperty("Accept-Encoding", "identity")
         try {
             val status = connection.responseCode
             if (status == 200) return connection

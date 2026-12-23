@@ -26,7 +26,7 @@ class ProxyClipboardTest {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             assertTrue(clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            assertTrue(clip.description.extras?.isEmpty != false)
+            assertTrue(clip.description.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true)
         }
     }
 }

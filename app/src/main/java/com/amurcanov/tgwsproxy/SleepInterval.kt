@@ -1,7 +1,15 @@
 package com.amurcanov.tgwsproxy
 
-internal fun needsWakeRefresh(before: Long?, after: Long?): Boolean =
-    before == null || after == null || after <= before
+internal fun needsWakeRefresh(
+    before: Long?,
+    after: Long?,
+    sentBefore: Long? = null,
+    sentAfter: Long? = null,
+): Boolean {
+    // Upload acknowledgements can be sparse. The same limit protects the periodic watchdog.
+    if (sentBefore != null && sentAfter != null && sentAfter - sentBefore > BULK_UPLOAD_BYTES) return false
+    return before == null || after == null || after <= before
+}
 
 /** Main-thread screen events, measured with elapsedRealtime (includes suspend). */
 internal class SleepInterval {

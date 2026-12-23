@@ -18,19 +18,20 @@ import com.amurcanov.tgwsproxy.BuildConfig
 import com.amurcanov.tgwsproxy.EngineOptions
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
 @Composable
 fun EngineSettingsSection(store: SettingsStore, running: Boolean, cfEnabled: Boolean) {
-    val saved by store.engineOptions.collectAsStateWithLifecycle(initialValue = EngineOptions())
-    var raw by rememberSaveable { mutableStateOf<String?>(null) }
-    val options = EngineOptions.fromJson(raw ?: saved.toJson())
-    var bufferText by rememberSaveable { mutableStateOf<String?>(null) }
+    val saved = store.engineOptions.collectAsStateWithLifecycle(initialValue = null).value ?: return
+    var options by remember { mutableStateOf<EngineOptions>(saved) }
+    var bufferText by remember { mutableStateOf<String?>(null) }
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     val buffer = bufferText ?: options.bufferKb.toString()
-    val scope = rememberCoroutineScope()
+    val scope = LocalLifecycleOwner.current.lifecycleScope
     fun save(value: EngineOptions) {
-        raw = value.toJson()
+        options = value
         scope.launch { store.saveEngineOptions(value) }
     }
     AppSectionCard {
@@ -56,11 +57,11 @@ fun EngineSettingsSection(store: SettingsStore, running: Boolean, cfEnabled: Boo
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        OutlinedTextField(value = options.workers, onValueChange = { save(options.copy(workers = it)) },
+        OutlinedTextField(value = options.workers, onValueChange = { if (it.length <= 8192) save(options.copy(workers = it)) },
             label = { Text(stringResource(R.string.engine_workers)) }, modifier = Modifier.fillMaxWidth(),
             isError = options.invalidWorkers(),
             supportingText = { Text(stringResource(if (options.invalidWorkers()) R.string.engine_domain_error else R.string.engine_workers_help)) }, enabled = !running)
-        OutlinedTextField(value = options.fakeTls, onValueChange = { save(options.copy(fakeTls = it)) },
+        OutlinedTextField(value = options.fakeTls, onValueChange = { if (it.length <= 253) save(options.copy(fakeTls = it)) },
             label = { Text(stringResource(R.string.engine_fake_tls)) }, modifier = Modifier.fillMaxWidth(),
             isError = options.invalidFakeTls(),
             supportingText = { Text(stringResource(if (options.invalidFakeTls()) R.string.engine_domain_error else R.string.engine_fake_tls_help)) }, singleLine = true, enabled = !running)
@@ -74,8 +75,10 @@ fun EngineSettingsSection(store: SettingsStore, running: Boolean, cfEnabled: Boo
             Text(stringResource(R.string.engine_proxy_protocol_help), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedTextField(value = buffer, onValueChange = { text ->
-                bufferText = text
-                save(options.copy(bufferKb = text.toIntOrNull() ?: 0))
+                if (text.length <= 4 && text.all { it in '0'..'9' }) {
+                    bufferText = text
+                    save(options.copy(bufferKb = text.toIntOrNull() ?: 0))
+                }
             },
                 isError = buffer.toIntOrNull() !in 4..4096,
                 supportingText = { Text(stringResource(R.string.engine_buffer_help)) },

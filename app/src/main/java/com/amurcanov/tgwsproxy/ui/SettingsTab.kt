@@ -2,11 +2,9 @@ package com.amurcanov.tgwsproxy.ui
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.ActivityNotFoundException
 import android.net.Uri
 import android.os.Build
-import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.annotation.StringRes
@@ -20,7 +18,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.Public
@@ -36,29 +33,27 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import com.amurcanov.tgwsproxy.ConnectionSettings
+import com.amurcanov.tgwsproxy.validIp
+import com.amurcanov.tgwsproxy.UPDATE_CHECK_NEVER
+import com.amurcanov.tgwsproxy.DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
 import kotlinx.coroutines.launch
-
-private fun generateRandomSecret(): String {
-    val bytes = ByteArray(16)
-    java.security.SecureRandom().nextBytes(bytes)
-    return bytes.joinToString("") { "%02x".format(it) }
-}
 
 fun openTelegram(context: Context, url: String) {
     try {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         context.startActivity(intent)
-    } catch (_: ActivityNotFoundException) {
+    } catch (error: RuntimeException) {
+        if (error !is ActivityNotFoundException && error !is SecurityException) throw error
         Toast.makeText(
             context,
             com.amurcanov.tgwsproxy.R.string.telegram_not_found,
@@ -69,113 +64,69 @@ fun openTelegram(context: Context, url: String) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsTab(settingsStore: SettingsStore) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+fun SettingsTab(settingsStore: SettingsStore, onAppearance: () -> Unit) {
+    // Switching tabs must not cancel a pending DataStore write.
+    val scope = LocalLifecycleOwner.current.lifecycleScope
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
-
-    val isExperimental by settingsStore.isExperimentalMode.collectAsStateWithLifecycle(initialValue = false)
-
-    val savedIsDcAuto by settingsStore.isDcAuto.collectAsStateWithLifecycle(initialValue = true)
-    val savedDc1 by settingsStore.dc1.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc2 by settingsStore.dc2.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_DIRECT_DC2_IP)
-    val savedDc3 by settingsStore.dc3.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc4 by settingsStore.dc4.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_DIRECT_DC4_IP)
-    val savedDc5 by settingsStore.dc5.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc203 by settingsStore.dc203.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc1m by settingsStore.dc1m.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc2m by settingsStore.dc2m.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc3m by settingsStore.dc3m.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc4m by settingsStore.dc4m.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc5m by settingsStore.dc5m.collectAsStateWithLifecycle(initialValue = "")
-    val savedDc203m by settingsStore.dc203m.collectAsStateWithLifecycle(initialValue = "")
-    val savedPort by settingsStore.port.collectAsStateWithLifecycle(initialValue = "1443")
-    val savedBindIp by settingsStore.bindIp.collectAsStateWithLifecycle(initialValue = "127.0.0.1")
-    val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
-    val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
-    val savedCustomDomainEnabled by settingsStore.customCfDomainEnabled.collectAsStateWithLifecycle(initialValue = false)
-    val savedCustomDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
+    val saved = settingsStore.connection.collectAsStateWithLifecycle(initialValue = null).value
+    val secret = settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = null).value
     val autoStartOnBoot = settingsStore.autoStartOnBoot.collectAsStateWithLifecycle(initialValue = null).value
-    val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
-
-    if (autoStartOnBoot == null) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(24.dp),
-                strokeWidth = 2.dp
-            )
-        }
+    if (saved == null || secret == null || autoStartOnBoot == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
     }
 
-    var isDcAuto by rememberSaveable(savedIsDcAuto) { mutableStateOf(savedIsDcAuto) }
-    var experimentalMode by rememberSaveable(isExperimental) { mutableStateOf(isExperimental) }
-    var dc1Text by rememberSaveable(savedDc1) { mutableStateOf(savedDc1) }
-    var dc2Text by rememberSaveable(savedDc2) { mutableStateOf(savedDc2) }
-    var dc3Text by rememberSaveable(savedDc3) { mutableStateOf(savedDc3) }
-    var dc4Text by rememberSaveable(savedDc4) { mutableStateOf(savedDc4) }
-    var dc5Text by rememberSaveable(savedDc5) { mutableStateOf(savedDc5) }
-    var dc203Text by rememberSaveable(savedDc203) { mutableStateOf(savedDc203) }
-    var dc1mText by rememberSaveable(savedDc1m) { mutableStateOf(savedDc1m) }
-    var dc2mText by rememberSaveable(savedDc2m) { mutableStateOf(savedDc2m) }
-    var dc3mText by rememberSaveable(savedDc3m) { mutableStateOf(savedDc3m) }
-    var dc4mText by rememberSaveable(savedDc4m) { mutableStateOf(savedDc4m) }
-    var dc5mText by rememberSaveable(savedDc5m) { mutableStateOf(savedDc5m) }
-    var dc203mText by rememberSaveable(savedDc203m) { mutableStateOf(savedDc203m) }
-
-    var portText by rememberSaveable(savedPort) { mutableStateOf(savedPort) }
-    var bindIpText by rememberSaveable(savedBindIp) { mutableStateOf(savedBindIp) }
-    var selectedPoolSize by rememberSaveable(savedPoolSize) { mutableIntStateOf(savedPoolSize) }
-    var cfEnabled by rememberSaveable(savedCfEnabled) { mutableStateOf(savedCfEnabled) }
-    var customCfDomainEnabled by rememberSaveable(savedCustomDomainEnabled) { mutableStateOf(savedCustomDomainEnabled) }
-    var customCfDomain by rememberSaveable(savedCustomDomain) { mutableStateOf(savedCustomDomain) }
-    var secretKeyText by remember(savedSecretKey) { mutableStateOf(if (savedSecretKey == "LOADING") "" else savedSecretKey) }
-
-    LaunchedEffect(savedSecretKey) {
-        if (savedSecretKey == "") {
-            val generated = generateRandomSecret()
-            secretKeyText = generated
-            settingsStore.saveSecretKey(generated)
-        } else if (savedSecretKey != "LOADING") {
-            secretKeyText = savedSecretKey
-        }
+    var draft by remember { mutableStateOf<ConnectionSettings>(saved) }
+    fun save(value: ConnectionSettings) {
+        draft = value
+        scope.launch { settingsStore.saveConnection(value) }
     }
-
-    var saveJob by remember { mutableStateOf<Job?>(null) }
-
-    fun scheduleSave() {
-        saveJob?.cancel()
-        saveJob = scope.launch {
-            delay(300)
-            settingsStore.saveAll(
-                isDcAuto, dc1Text, dc2Text, dc3Text, dc4Text, dc5Text, dc203Text,
-                dc1mText, dc2mText, dc3mText, dc4mText, dc5mText, dc203mText,
-                experimentalMode, bindIpText, portText, selectedPoolSize,
-                cfEnabled, customCfDomainEnabled, customCfDomain, secretKeyText
-            )
-        }
+    fun editAddress(id: Int, value: String) {
+        save(draft.copy(addresses = draft.addresses + (id to value)))
+    }
+    val cfEnabled = draft.cfEnabled
+    var showSecret by remember { mutableStateOf(false) }
+    var confirmRotation by remember { mutableStateOf(false) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(Unit) {
+        onPauseOrDispose { showSecret = false }
+    }
+    if (confirmRotation) {
+        AlertDialog(
+            onDismissRequest = { confirmRotation = false },
+            title = { Text(stringResource(R.string.change_key)) },
+            text = { Text(stringResource(R.string.change_key_warning)) },
+            confirmButton = {
+                TextButton(enabled = !isRunning, onClick = {
+                    confirmRotation = false
+                    showSecret = false
+                    if (!ProxyService.isRunning.value) scope.launch { settingsStore.rotateSecret() }
+                }) { Text(stringResource(R.string.change_key)) }
+            },
+            dismissButton = { TextButton(onClick = { confirmRotation = false }) {
+                Text(stringResource(android.R.string.cancel))
+            } }
+        )
     }
 
     var showIpSetupDialog by rememberSaveable { mutableStateOf(false) }
     val scrollState = rememberScrollState()
 
-    if (showIpSetupDialog) {
+    if (showIpSetupDialog && !isRunning) {
         IpSetupDialog(
-            isExperimental = experimentalMode,
-            onExperimentalChange = { experimentalMode = it; scheduleSave() },
-            dc1Text = dc1Text, onDc1Change = { dc1Text = it; scheduleSave() },
-            dc2Text = dc2Text, onDc2Change = { dc2Text = it; scheduleSave() },
-            dc3Text = dc3Text, onDc3Change = { dc3Text = it; scheduleSave() },
-            dc4Text = dc4Text, onDc4Change = { dc4Text = it; scheduleSave() },
-            dc5Text = dc5Text, onDc5Change = { dc5Text = it; scheduleSave() },
-            dc203Text = dc203Text, onDc203Change = { dc203Text = it; scheduleSave() },
-            dc1mText = dc1mText, onDc1mChange = { dc1mText = it; scheduleSave() },
-            dc2mText = dc2mText, onDc2mChange = { dc2mText = it; scheduleSave() },
-            dc3mText = dc3mText, onDc3mChange = { dc3mText = it; scheduleSave() },
-            dc4mText = dc4mText, onDc4mChange = { dc4mText = it; scheduleSave() },
-            dc5mText = dc5mText, onDc5mChange = { dc5mText = it; scheduleSave() },
-            dc203mText = dc203mText, onDc203mChange = { dc203mText = it; scheduleSave() },
+            isExperimental = draft.experimental,
+            onExperimentalChange = { save(draft.copy(experimental = it)) },
+            dc1Text = draft.addresses[1].orEmpty(), onDc1Change = { editAddress(1, it) },
+            dc2Text = draft.addresses[2].orEmpty(), onDc2Change = { editAddress(2, it) },
+            dc3Text = draft.addresses[3].orEmpty(), onDc3Change = { editAddress(3, it) },
+            dc4Text = draft.addresses[4].orEmpty(), onDc4Change = { editAddress(4, it) },
+            dc5Text = draft.addresses[5].orEmpty(), onDc5Change = { editAddress(5, it) },
+            dc203Text = draft.addresses[203].orEmpty(), onDc203Change = { editAddress(203, it) },
+            dc1mText = draft.addresses[-1].orEmpty(), onDc1mChange = { editAddress(-1, it) },
+            dc2mText = draft.addresses[-2].orEmpty(), onDc2mChange = { editAddress(-2, it) },
+            dc3mText = draft.addresses[-3].orEmpty(), onDc3mChange = { editAddress(-3, it) },
+            dc4mText = draft.addresses[-4].orEmpty(), onDc4mChange = { editAddress(-4, it) },
+            dc5mText = draft.addresses[-5].orEmpty(), onDc5mChange = { editAddress(-5, it) },
+            dc203mText = draft.addresses[-203].orEmpty(), onDc203mChange = { editAddress(-203, it) },
             onDismiss = { showIpSetupDialog = false }
         )
     }
@@ -189,18 +140,20 @@ fun SettingsTab(settingsStore: SettingsStore) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp),
+                .heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = stringResource(com.amurcanov.tgwsproxy.R.string.settings),
+                modifier = Modifier.weight(1f),
+                text = stringResource(R.string.settings),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onSurface
             )
+            AppearanceButton(onAppearance)
         }
 
         Spacer(modifier = Modifier.height(8.dp))
-        
+
         AppSectionCard {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -215,67 +168,48 @@ fun SettingsTab(settingsStore: SettingsStore) {
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                Text(
-                    "IP и Порт",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)
-                )
-                Surface(
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                    color = androidx.compose.ui.graphics.Color.Transparent
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = bindIpText,
-                            onValueChange = { newValue ->
-                                bindIpText = newValue.filter { it.isDigit() || it == '.' }
-                                scheduleSave()
-                            },
-                            modifier = Modifier.weight(1f).padding(horizontal = 16.dp),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            ),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
-                        )
-                        
-                        VerticalDivider(
-                            modifier = Modifier.fillMaxHeight().padding(vertical = 8.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                        )
-                        
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = portText,
-                            onValueChange = { 
-                                val filtered = it.filter { char -> char.isDigit() }
-                                if (filtered.length <= 5) { 
-                                    portText = filtered
-                                    scheduleSave() 
-                                } 
-                            },
-                            modifier = Modifier.width(64.dp).padding(horizontal = 8.dp),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            ),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                        )
-                    }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = draft.bindIp,
+                        onValueChange = { text ->
+                            if (text.length <= 15 && text.all { it in '0'..'9' || it == '.' }) {
+                                save(draft.copy(bindIp = text))
+                            }
+                        },
+                        enabled = !isRunning,
+                        label = { Text(stringResource(R.string.listen_ip)) },
+                        modifier = Modifier.weight(1.7f),
+                        isError = !validIp(draft.bindIp),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                    )
+                    OutlinedTextField(
+                        value = draft.port,
+                        onValueChange = { text ->
+                            if (text.length <= 5 && text.all { it in '0'..'9' }) save(draft.copy(port = text))
+                        },
+                        enabled = !isRunning,
+                        label = { Text(stringResource(R.string.listen_port)) },
+                        modifier = Modifier.weight(1f),
+                        isError = draft.port.toIntOrNull() !in 1..65535,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
+                }
+                val error = when {
+                    !validIp(draft.bindIp) -> R.string.invalid_address
+                    draft.port.toIntOrNull() !in 1..65535 -> R.string.invalid_port
+                    else -> null
+                }
+                if (error != null) {
+                    Text(stringResource(error), color = MaterialTheme.colorScheme.error)
+                } else if (!draft.bindIp.startsWith("127.")) {
+                    Text(stringResource(R.string.non_local_bind), color = MaterialTheme.colorScheme.error)
                 }
                 OutlinedButton(
                     onClick = { showIpSetupDialog = true },
                     enabled = !cfEnabled && !isRunning,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(24.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
                         containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -319,12 +253,11 @@ fun SettingsTab(settingsStore: SettingsStore) {
                     poolOptions.forEach { size ->
                         PoolChip(
                             label = "$size",
-                            selected = selectedPoolSize == size,
+                            selected = draft.poolSize == size,
                             enabled = !isRunning,
-                            modifier = Modifier.weight(1f).height(48.dp)
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
                         ) {
-                            selectedPoolSize = size
-                            scheduleSave()
+                            save(draft.copy(poolSize = size))
                         }
                     }
                 }
@@ -352,32 +285,20 @@ fun SettingsTab(settingsStore: SettingsStore) {
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                OutlinedTextField(
-                    value = secretKeyText,
-                    onValueChange = {},
-                    readOnly = true,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    trailingIcon = {
-                        IconButton(
-                            onClick = {
-                                val newKey = generateRandomSecret()
-                                secretKeyText = newKey
-                                scope.launch { settingsStore.saveSecretKey(newKey) }
-                                scheduleSave()
-                            },
-                            enabled = !isRunning
-                        ) {
-                            Icon(Icons.Default.Refresh, null, tint = MaterialTheme.colorScheme.primary)
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    )
-                )
+                if (showSecret) {
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(secret, style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { showSecret = !showSecret }, modifier = Modifier.weight(1f)) {
+                        Text(stringResource(if (showSecret) R.string.hide_key else R.string.show_key))
+                    }
+                    OutlinedButton(enabled = !isRunning, onClick = { confirmRotation = true }) {
+                        Text(stringResource(R.string.change_key))
+                    }
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
@@ -406,9 +327,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
                 Switch(
                     checked = cfEnabled,
                     onCheckedChange = {
-                        cfEnabled = it
-                        isDcAuto = it
-                        scheduleSave()
+                        save(draft.copy(cfEnabled = it, dcAuto = it))
                     },
                     enabled = !isRunning
                 )
@@ -451,11 +370,39 @@ fun SettingsTab(settingsStore: SettingsStore) {
             }
 
             AutostartHelp()
+            HorizontalDivider()
+            UpdateFrequency(settingsStore)
         }
 
         Spacer(Modifier.height(12.dp))
         EngineSettingsSection(settingsStore, isRunning, cfEnabled)
         Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun UpdateFrequency(store: SettingsStore) {
+    val hours = store.updateCheckIntervalHours.collectAsStateWithLifecycle(initialValue = null).value ?: return
+    val scope = LocalLifecycleOwner.current.lifecycleScope
+    var expanded by remember { mutableStateOf(false) }
+    @Composable
+    fun label(value: Int) = if (value <= 0) stringResource(R.string.interval_never)
+        else stringResource(R.string.interval_hours, value)
+
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(R.string.check_frequency), Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+        Box {
+            OutlinedButton(onClick = { expanded = true }) { Text(label(hours)) }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                listOf(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, 24, 48, UPDATE_CHECK_NEVER).forEach { choice ->
+                    DropdownMenuItem(text = { Text(label(choice)) }, onClick = {
+                        expanded = false
+                        scope.launch { store.saveUpdateCheckIntervalHours(choice) }
+                    })
+                }
+            }
+        }
     }
 }
 
@@ -526,7 +473,7 @@ private fun PoolChip(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(24.dp),
-        modifier = modifier.height(48.dp),
+        modifier = modifier.heightIn(min = 48.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
             contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
@@ -560,7 +507,7 @@ private fun IpSetupDialog(
     onDismiss: () -> Unit
 ) {
     val onIpChange = { newValue: String, update: (String) -> Unit ->
-        update(newValue.filter { it.isDigit() || it == '.' })
+        if (newValue.length <= 15 && newValue.all { it in '0'..'9' || it == '.' }) update(newValue)
     }
 
     Dialog(
@@ -600,9 +547,10 @@ private fun IpSetupDialog(
                         OutlinedTextField(
                             value = value,
                             onValueChange = { onIpChange(it, update) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            isError = value.isNotBlank() && !validIp(value),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                             shape = RoundedCornerShape(24.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = MaterialTheme.colorScheme.primary,
@@ -661,7 +609,7 @@ private fun IpSetupDialog(
 
                 Button(
                     onClick = onDismiss,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = RoundedCornerShape(24.dp)
                 ) {
                     Text(stringResource(com.amurcanov.tgwsproxy.R.string.done), fontWeight = FontWeight.SemiBold)

@@ -158,7 +158,7 @@ fun AppUpdateDialog(
                                     } catch (cancelled: CancellationException) {
                                         throw cancelled
                                     } catch (error: Exception) {
-                                        android.util.Log.w("TgWsProxy", "APK update failed", error)
+                                        android.util.Log.w("TgWsProxy", "APK update failed: ${error.javaClass.simpleName}")
                                         message = R.string.update_download_failed
                                     } finally {
                                         progress = null

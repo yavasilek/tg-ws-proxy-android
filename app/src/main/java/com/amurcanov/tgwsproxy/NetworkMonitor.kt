@@ -32,6 +32,8 @@ class NetworkMonitor(context: Context, private val changed: (NetworkSnapshot) ->
                     current = network
                     blocked = false
                     latest = NetworkSnapshot(network.toString(), false, false)
+                    // On Android 7, onAvailable may have no following capabilities callback.
+                    if (Build.VERSION.SDK_INT < 26) resample()
                 }
             }
         }

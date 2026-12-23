@@ -23,7 +23,6 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
-import com.amurcanov.tgwsproxy.R
 
 // ═══ System Font Family ═══
 val AppFontFamily = FontFamily.Default
@@ -217,13 +216,11 @@ object AppColors {
     val terminalBlue = Color(0xFF42A5F5)
     val terminalRed = Color(0xFFEF5350)
     val terminalOrange = Color(0xFFFF7043)
-    val terminalYellow = Color(0xFFFFC107)
     val terminalCounter = Color(0xFF1E88E5)
 
     val github = Color(0xFF24292E)
     val githubDark = Color(0xFF333C47)
 
-    val donate = Color(0xFF8B3FFD)
 }
 
 @Composable

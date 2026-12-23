@@ -5,7 +5,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import com.amurcanov.tgwsproxy.R
+import com.amurcanov.tgwsproxy.SupportReport
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -49,30 +58,24 @@ fun LogsTab(settingsStore: SettingsStore) {
     val savedError by settingsStore.logShowError.collectAsStateWithLifecycle(initialValue = SettingsStore.DEFAULT_LOG_SHOW_ERROR)
     val savedNull by settingsStore.logShowNull.collectAsStateWithLifecycle(initialValue = false)
 
-    val filteredLogs = remember(currentLogs, savedInfo, savedError, savedNull) {
-        if (savedNull) currentLogs else {
-            currentLogs.filter { entry ->
-                entry.isEssential ||
-                (savedInfo && entry.priority == 4) ||
-                (savedError && entry.priority >= 5)
-            }
+    var search by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    val filteredLogs = remember(currentLogs, savedInfo, savedError, savedNull, search) {
+        visibleLogs(currentLogs, savedInfo, savedError, savedNull, search)
+    }
+    val listState = rememberLazyListState()
+    var follow by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(true) }
+    val formatter = remember { java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()) }
+    LaunchedEffect(listState) {
+        var userScrolled = false
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
+            if (scrolling) userScrolled = true
+            else if (userScrolled) follow = !listState.canScrollForward
         }
     }
-
-    val listState = rememberLazyListState()
-    var hasInitialScrolled by remember { mutableStateOf(false) }
-
-    // Auto-scroll logic
-    LaunchedEffect(filteredLogs.size) {
-        if (filteredLogs.isNotEmpty()) {
-            if (!hasInitialScrolled) {
-                // Absolute instant jump on first appearance
-                listState.scrollToItem(filteredLogs.size - 1)
-                hasInitialScrolled = true
-            } else {
-                // Smooth scroll only for new incoming logs
-                listState.animateScrollToItem(filteredLogs.size - 1)
-            }
+    LaunchedEffect(filteredLogs.lastOrNull()?.key, follow) {
+        if (follow && filteredLogs.isNotEmpty() && !listState.isScrollInProgress) {
+            listState.scrollToItem(filteredLogs.lastIndex)
         }
     }
 
@@ -83,44 +86,58 @@ fun LogsTab(settingsStore: SettingsStore) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                stringResource(com.amurcanov.tgwsproxy.R.string.event_log),
+                stringResource(R.string.event_log),
+                modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onSurface
             )
             Row {
+                IconButton(onClick = { searching = !searching; search = "" }) {
+                    Icon(if (searching) Icons.Default.Close else Icons.Default.Search,
+                        contentDescription = stringResource(R.string.log_search), tint = MaterialTheme.colorScheme.primary)
+                }
                 IconButton(onClick = { showSupportReport = true }) {
-                    Icon(Icons.Default.Share, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.support_share), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.Share, contentDescription = stringResource(R.string.support_share), tint = MaterialTheme.colorScheme.primary)
                 }
                 IconButton(onClick = { LogManager.clearLogs() }) {
-                    Icon(Icons.Default.Delete, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.clear), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.clear), tint = MaterialTheme.colorScheme.primary)
                 }
-                IconButton(onClick = {
-                    val text = filteredLogs.joinToString("\n") { "${com.amurcanov.tgwsproxy.SupportReport.utc(it.timestamp)} ${it.message} (x${it.count})" }
-                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = ClipData.newPlainText("TgWsProxy Logs", text)
-                    clipboard.setPrimaryClip(clip)
-                    Toast.makeText(context, context.getString(com.amurcanov.tgwsproxy.R.string.copied), Toast.LENGTH_SHORT).show()
+                IconButton(enabled = filteredLogs.isNotEmpty(), onClick = {
+                    scope.launch {
+                        val (text, truncated) = withContext(Dispatchers.Default) { logClipboardText(filteredLogs) }
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("TgWsProxy Logs", text))
+                        if (truncated || android.os.Build.VERSION.SDK_INT < 33) {
+                            Toast.makeText(context, if (truncated) R.string.log_clip_limit else R.string.copied,
+                                Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.copy), tint = MaterialTheme.colorScheme.primary)
+                    Icon(Icons.Default.ContentCopy, contentDescription = stringResource(R.string.copy), tint = MaterialTheme.colorScheme.primary)
                 }
             }
         }
 
+        if (searching) {
+            OutlinedTextField(value = search, onValueChange = { search = it.take(128); follow = true },
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp), singleLine = true,
+                label = { Text(stringResource(R.string.log_search)) })
+        }
         Row(
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LogFilterChip("INFO", savedInfo && !savedNull, true, modifier = Modifier.weight(1f)) {
-                scope.launch { settingsStore.saveLogFilters(false, !savedInfo, savedError, false) }
+                scope.launch { settingsStore.saveLogFilters(!savedInfo, savedError, false) }
             }
             LogFilterChip("ERROR", savedError && !savedNull, true, modifier = Modifier.weight(1f)) {
-                scope.launch { settingsStore.saveLogFilters(false, savedInfo, !savedError, false) }
+                scope.launch { settingsStore.saveLogFilters(savedInfo, !savedError, false) }
             }
-            LogFilterChip(stringResource(com.amurcanov.tgwsproxy.R.string.logs_all), savedNull, true, modifier = Modifier.weight(1f)) {
-                scope.launch { settingsStore.saveLogFilters(false, true, true, !savedNull) }
+            LogFilterChip(stringResource(R.string.logs_all), savedNull, true, modifier = Modifier.weight(1f)) {
+                scope.launch { settingsStore.saveLogFilters(savedInfo, savedError, !savedNull) }
             }
         }
-        val isDark = isSystemInDarkTheme()
+        val isDark = MaterialTheme.colorScheme.background.luminance() < 0.22f
         val terminalBg = if (isDark) AppColors.terminalBgDark else AppColors.terminalBg
 
         Box(
@@ -130,7 +147,11 @@ fun LogsTab(settingsStore: SettingsStore) {
                 .background(terminalBg)
         ) {
             if (filteredLogs.isEmpty()) Text(
-                stringResource(if (currentLogs.isEmpty()) com.amurcanov.tgwsproxy.R.string.logs_empty else com.amurcanov.tgwsproxy.R.string.logs_filtered_empty),
+                stringResource(when {
+                    currentLogs.isEmpty() -> R.string.logs_empty
+                    search.isNotBlank() -> R.string.log_no_matches
+                    else -> R.string.logs_filtered_empty
+                }),
                 modifier = Modifier.padding(20.dp), color = AppColors.terminalText)
             LazyColumn(
                 state = listState,
@@ -141,7 +162,15 @@ fun LogsTab(settingsStore: SettingsStore) {
                     items = filteredLogs,
                     key = { it.key }
                 ) { entry ->
-                    LogLine(entry)
+                    LogLine(entry, formatter)
+                }
+            }
+            if (!follow && filteredLogs.isNotEmpty()) {
+                SmallFloatingActionButton(
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                    onClick = { follow = true }
+                ) {
+                    Icon(Icons.Default.KeyboardArrowDown, stringResource(R.string.log_latest))
                 }
             }
         }
@@ -160,7 +189,7 @@ private fun LogFilterChip(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(24.dp),
-        modifier = modifier.height(52.dp),
+        modifier = modifier.heightIn(min = 48.dp).semantics { this.selected = selected },
         contentPadding = PaddingValues(0.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
@@ -178,7 +207,7 @@ private fun LogFilterChip(
 }
 
 @Composable
-private fun LogLine(entry: LogEntry) {
+private fun LogLine(entry: LogEntry, formatter: java.text.DateFormat) {
     val color = when (entry.priority) {
         6 -> AppColors.terminalRed
         5 -> AppColors.terminalOrange
@@ -191,8 +220,7 @@ private fun LogLine(entry: LogEntry) {
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Count badge
-        Surface(
+        if (entry.count > 1) Surface(
             color = AppColors.terminalCounter.copy(alpha = 0.2f),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.defaultMinSize(minWidth = 22.dp, minHeight = 22.dp)
@@ -212,7 +240,7 @@ private fun LogLine(entry: LogEntry) {
         }
 
         Spacer(modifier = Modifier.width(6.dp))
-        
+
         val icon = when (entry.priority) {
             6 -> Icons.Default.Error
             5 -> Icons.Default.Warning
@@ -220,19 +248,19 @@ private fun LogLine(entry: LogEntry) {
             3 -> Icons.Default.BugReport
             else -> Icons.Default.Info
         }
-        
+
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = color.copy(alpha = 0.8f),
             modifier = Modifier.size(14.dp)
         )
-        
+
         Spacer(modifier = Modifier.width(6.dp))
 
         Text(
             text = remember(entry.timestamp, entry.message) {
-                java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(entry.timestamp)) + " " + entry.message
+                formatter.format(java.util.Date(entry.timestamp)) + " " + entry.message
             },
             color = color,
             fontSize = 13.sp,
@@ -242,4 +270,27 @@ private fun LogLine(entry: LogEntry) {
             modifier = Modifier.weight(1f)
         )
     }
+}
+
+
+internal fun visibleLogs(entries: List<LogEntry>, info: Boolean, errors: Boolean, all: Boolean, search: String): List<LogEntry> {
+    val term = search.trim()
+    if (all && term.isEmpty()) return entries
+    return entries.filter { entry ->
+        val visible = all || (info && entry.priority == 4) || (errors && entry.priority >= 5)
+        visible && (term.isEmpty() || entry.message.contains(term, ignoreCase = true))
+    }
+}
+
+// Stay comfortably below the Binder limit even with UTF-16 clipboard text.
+internal fun logClipboardText(entries: List<LogEntry>): Pair<String, Boolean> {
+    val lines = ArrayList<String>(entries.size)
+    var length = 0
+    for (entry in entries.asReversed()) {
+        val line = "${SupportReport.utc(entry.timestamp)} ${entry.message} (x${entry.count})"
+        if (length + line.length + 1 > 128_000) break
+        length += line.length + 1
+        lines.add(line)
+    }
+    return lines.asReversed().joinToString("\n") to (lines.size < entries.size)
 }

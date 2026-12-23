@@ -65,7 +65,7 @@ class DiagnosticLogTest {
 
     @Test fun preparedReportIsIndependentOfDisplayFiltersAndSharedFileIsReadable() = runBlocking {
         val store = SettingsStore(context)
-        store.saveLogFilters(false, false, false, true)
+        store.saveLogFilters(false, false, true)
         LogManager.record(Log.WARN, "Support test event")
         val report = SupportReport.prepare(context, store, "Cannot connect to https://private.example.com")
         assertTrue(report.contains("Support test event"))
@@ -80,7 +80,7 @@ class DiagnosticLogTest {
         assertEquals("content", uri.scheme)
         val fileText = context.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
         assertEquals(report, fileText)
-        store.saveLogFilters(false, true, true, false)
+        store.saveLogFilters(true, true, false)
     }
 
     @Test fun zzPersistsAnEventForProcessRestartVerification() {

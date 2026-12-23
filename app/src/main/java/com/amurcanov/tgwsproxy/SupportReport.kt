@@ -33,15 +33,21 @@ object SupportReport {
         }
         return manager.activeNetworkInfo?.let { "${it.typeName}, connected=${it.isConnected}" } ?: "none"
     }
-    fun utc(time: Long): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
-        .apply { timeZone = TimeZone.getTimeZone("UTC") }.format(Date(time))
+    private fun utcFormat() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+        .apply { timeZone = TimeZone.getTimeZone("UTC") }
+
+    private val timestamps = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue() = utcFormat()
+    }
+    fun utc(time: Long): String = requireNotNull(timestamps.get()).format(Date(time))
 
     suspend fun prepare(context: Context, store: SettingsStore, note: String): String = withContext(Dispatchers.IO) {
         if (ProxyService.isRunning.value) LogManager.captureNative()
-        val options = store.engineOptions.first()
+        val connection = store.connection.first()
+        val options = connection.engine
         val stats = if (ProxyService.isRunning.value) runCatching { NativeProxy.getStats() }.getOrNull() else null
-        val settings = "Cloudflare=${store.cfproxyEnabled.first()}, pool=${store.poolSize.first()}, " +
-            "port=${store.port.first().toIntOrNull() ?: "invalid"}, " +
+        val settings = "Cloudflare=${connection.cfEnabled}, pool=${connection.poolSize}, " +
+            "port=${connection.port.toIntOrNull() ?: "invalid"}, " +
             "h2=${options.h2}, noSecure=${options.noSecure}, cfPort80Fallback=${options.cfPort80Fallback}, testDc=${options.testDc}, " +
             "proxyProtocol=${options.proxyProtocol}, bufferKb=${options.bufferKb}, " +
             "workersConfigured=${options.workers.isNotBlank()}, fakeTlsConfigured=${options.fakeTls.isNotBlank()}, " +

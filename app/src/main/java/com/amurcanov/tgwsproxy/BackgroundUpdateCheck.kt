@@ -29,24 +29,39 @@ private const val NOTIFICATION_ID = 13802
 private const val CHANNEL_ID = "app_updates"
 
 internal fun observeUpdateSchedule(context: Context) {
-    CoroutineScope(Dispatchers.Main).launch {
-        val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+    // Querying and persisting jobs uses synchronous system-service calls.
+    CoroutineScope(Dispatchers.IO).launch {
         SettingsStore(context).updateCheckIntervalHours.distinctUntilChanged().collect { hours ->
-            val interval = updateIntervalHoursToMillis(hours)
-            if (interval == null) {
-                scheduler.cancel(JOB_ID)
-                dismissUpdateNotification(context)
-            } else if (scheduler.allPendingJobs.none { it.id == JOB_ID && it.intervalMillis == interval }) {
-                val job = JobInfo.Builder(JOB_ID, ComponentName(context, BackgroundUpdateCheck::class.java))
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setPeriodic(interval)
-                    .setPersisted(true)
-                    .build()
-                if (scheduler.schedule(job) != JobScheduler.RESULT_SUCCESS) {
-                    Log.w("TgWsProxy", "Android did not schedule the background update check")
-                }
+            try {
+                applyUpdateSchedule(context, updateIntervalHoursToMillis(hours))
+            } catch (error: RuntimeException) {
+                // A scheduling failure must not disable the observer for subsequent changes.
+                Log.w("TgWsProxy", "Cannot change the background update schedule", error)
             }
         }
+    }
+}
+
+private fun applyUpdateSchedule(context: Context, interval: Long?) {
+    val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+    if (interval == null) {
+        dismissUpdateNotification(context)
+        scheduler.cancel(JOB_ID)
+        return
+    }
+    val existing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        scheduler.getPendingJob(JOB_ID)
+    } else {
+        scheduler.allPendingJobs.firstOrNull { it.id == JOB_ID }
+    }
+    if (existing?.intervalMillis == interval) return
+    val job = JobInfo.Builder(JOB_ID, ComponentName(context, BackgroundUpdateCheck::class.java))
+        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+        .setPeriodic(interval)
+        .setPersisted(true)
+        .build()
+    if (scheduler.schedule(job) != JobScheduler.RESULT_SUCCESS) {
+        Log.w("TgWsProxy", "Android did not schedule the background update check")
     }
 }
 

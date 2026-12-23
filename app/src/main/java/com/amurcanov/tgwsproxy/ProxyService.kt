@@ -37,8 +37,10 @@ class ProxyService : Service() {
     private var lastNotificationContent: String = ""
     private var lastNotificationAtMs: Long = 0L
     private var notificationStartedAtMs: Long = 0L
-    @Volatile
+    // Commands and native completions are serialized on the main dispatcher.
     private var stopInProgress = false
+    private var pendingStart: Intent? = null
+    private var restoreJob: Job? = null
     private var lastDeliveredStartId = 0
     private val serviceScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
     private var requested = false
@@ -138,28 +140,35 @@ class ProxyService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastDeliveredStartId = startId
-        // Even a redundant start racing a stop must acknowledge startForegroundService.
-        if (intent?.action == ACTION_START) promoteToForeground()
         when (intent?.action) {
             ACTION_START -> {
-                Log.i(TAG, "Start requested")
-                val bindIp = intent.getStringExtra(EXTRA_BIND_IP) ?: "127.0.0.1"
-                val port = intent.getIntExtra(EXTRA_PORT, 1443)
-                val ips = intent.getStringExtra(EXTRA_IPS) ?: ""
-                val poolSize = intent.getIntExtra(EXTRA_POOL_SIZE, 4)
-                val cfEnabled = intent.getBooleanExtra(EXTRA_CFPROXY_ENABLED, true)
-                val cfPriority = intent.getBooleanExtra(EXTRA_CFPROXY_PRIORITY, true)
-                val cfDomain = intent.getStringExtra(EXTRA_CFPROXY_DOMAIN) ?: ""
-                val secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: ""
-                startProxy(bindIp, port, ips, poolSize, cfEnabled, cfPriority, cfDomain, secretKey,
-                    intent.getStringExtra(EXTRA_ENGINE_OPTIONS) ?: "{}")
+                restoreJob?.cancel()
+                if (stopInProgress || requested) {
+                    // Acknowledge startForegroundService even while the old listener is closing.
+                    promoteToForeground()
+                    if (stopInProgress) pendingStart = intent
+                } else {
+                    startFromIntent(intent)
+                }
             }
             ACTION_STOP -> {
                 stopProxy()
             }
             ACTION_RESTART -> {
                 if (requested) restartProxy()
-                else serviceScope.launch { ProxyController.startFromSavedSettings(this@ProxyService) }
+                else if (!stopInProgress && restoreJob?.isActive != true) {
+                    restoreJob = serviceScope.launch {
+                        val started = try {
+                            ProxyController.startFromSavedSettings(this@ProxyService)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Could not restore proxy settings", e)
+                            false
+                        }
+                        if (!started) stopProxy(ConnectionState.ERROR)
+                    }
+                }
             }
             null -> {
                 // Service restarted by system after being killed (START_REDELIVER_INTENT)
@@ -175,6 +184,21 @@ class ProxyService : Service() {
         // START_REDELIVER_INTENT: if the system kills the service, it will restart it
         // and re-deliver the last intent, so we don't lose the config.
         return START_REDELIVER_INTENT
+    }
+
+    private fun startFromIntent(intent: Intent) {
+        Log.i(TAG, "Start requested")
+        startProxy(
+            bindIp = intent.getStringExtra(EXTRA_BIND_IP) ?: "127.0.0.1",
+            port = intent.getIntExtra(EXTRA_PORT, 1443),
+            ips = intent.getStringExtra(EXTRA_IPS) ?: "",
+            poolSize = intent.getIntExtra(EXTRA_POOL_SIZE, 4),
+            cfEnabled = intent.getBooleanExtra(EXTRA_CFPROXY_ENABLED, true),
+            cfPriority = intent.getBooleanExtra(EXTRA_CFPROXY_PRIORITY, true),
+            cfDomain = intent.getStringExtra(EXTRA_CFPROXY_DOMAIN) ?: "",
+            secretKey = intent.getStringExtra(EXTRA_SECRET_KEY) ?: "",
+            engineOptions = intent.getStringExtra(EXTRA_ENGINE_OPTIONS) ?: "{}",
+        )
     }
 
     private fun startProxy(bindIp: String, port: Int, ips: String, poolSize: Int = 4,
@@ -200,11 +224,10 @@ class ProxyService : Service() {
         lastEngineOptions = engineOptions
         notificationStartedAtMs = System.currentTimeMillis()
         lastNotificationContent = getString(R.string.notification_starting)
-        lastNotificationAtMs = notificationStartedAtMs
+        lastNotificationAtMs = SystemClock.elapsedRealtime()
 
         promoteToForeground()
 
-        stopInProgress = false
         val token = generation
         serviceScope.launch {
             lifecycleMutex.withLock {
@@ -280,19 +303,18 @@ class ProxyService : Service() {
     private fun startStatsPolling(token: Int) {
         statsJob?.cancel()
         statsJob = serviceScope.launch {
-            var active = 0
-            var holdCpu = false
             val lease = TrafficWakeLease()
             val watch = TrafficWatch()
             var due = SystemClock.uptimeMillis()
             while (isActive && requested && token == generation) {
+                var holdCpu = false
                 try {
                     if (engineReady) {
                         val observedNetwork = networkRevision
                         val observeRoute = network.available && !recoveryPending
                         val raw = withContext(Dispatchers.IO) { NativeProxy.getStats() }
                         if (raw != null && token == generation && requested) {
-                            active = extractStat(raw, "active=").toIntOrNull() ?: 0
+                            val active = extractStat(raw, "active=").toIntOrNull() ?: 0
                             if (observeRoute && observedNetwork == networkRevision && !recoveryPending) {
                                 _lastUpstreamRoute.value = UpstreamRouteObservation.fromStats(
                                     extractStat(raw, "upstream_route="),
@@ -319,7 +341,7 @@ class ProxyService : Service() {
                             holdCpu = lease.update(SystemClock.elapsedRealtime(), network.available && !recoveryPending, active,
                                 sent ?: 0L, received ?: 0L)
                             if (holdCpu) acquireWakeLock() else releaseWakeLock()
-                            val total = parseHumanBytes(extractStat(raw, "up=")) + parseHumanBytes(extractStat(raw, "down="))
+                            val total = (sent ?: 0L).toDouble() + (received ?: 0L)
                             val routeUsedPort80 = _lastUpstreamRoute.value?.route?.cloudflarePort80 == true
                             val prefix = getString(connectionStatusResource(_connectionState.value, routeUsedPort80))
                             updateNotification(prefix + " - " + getString(R.string.notification_traffic, formatBytes(total), active))
@@ -346,21 +368,25 @@ class ProxyService : Service() {
         fun current() = requested && !stopInProgress && engineReady && !recoveryPending &&
             token == generation && network.available && revision == networkRevision
         wakeJob = serviceScope.launch {
-            val before = receivedBytes()
+            val before = wakeTraffic()
             delay(1_500)
             if (!current()) return@launch
-            val after = receivedBytes()
+            val after = wakeTraffic()
             // A full refresh closes every Telegram socket. Preserve live transfers.
-            if (!current() || !needsWakeRefresh(before, after)) return@launch
-            if (reason != "screen wake" && (before == null || after == null)) return@launch
+            if (!current() || !needsWakeRefresh(before?.received, after?.received, before?.sent, after?.sent)) return@launch
+            if (reason != "screen wake" && (before?.received == null || after?.received == null)) return@launch
             Log.i(TAG, "Refreshing idle connections after $reason")
             updateNetwork(network, wake = true)
         }
     }
 
-    private suspend fun receivedBytes(): Long? = withContext(Dispatchers.IO) {
+    private data class WakeTraffic(val received: Long?, val sent: Long?)
+
+    private suspend fun wakeTraffic(): WakeTraffic? = withContext(Dispatchers.IO) {
         try {
-            NativeProxy.getStats()?.let { extractStat(it, "down_bytes=").toLongOrNull() }
+            NativeProxy.getStats()?.let {
+                WakeTraffic(extractStat(it, "down_bytes=").toLongOrNull(), extractStat(it, "up_bytes=").toLongOrNull())
+            }
         } catch (_: RuntimeException) {
             null
         }
@@ -369,6 +395,7 @@ class ProxyService : Service() {
     private fun onNetworkChanged(value: NetworkSnapshot) = updateNetwork(value, wake = false)
 
     private fun updateNetwork(value: NetworkSnapshot, wake: Boolean) {
+        if (!wake && hasNetworkSnapshot && network == value) return
         val recover = wake || (hasNetworkSnapshot && value.needsRecoveryAfter(network))
         if (wake || value.route != network.route || value.available != network.available) networkRevision++
         hasNetworkSnapshot = true
@@ -453,7 +480,7 @@ class ProxyService : Service() {
     }
 
     private fun updateNotification(content: String, force: Boolean = false) {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (!force) {
             if (content == lastNotificationContent) return
             if (lastNotificationAtMs != 0L && now - lastNotificationAtMs < NOTIFICATION_MIN_UPDATE_MS) return
@@ -512,17 +539,6 @@ class ProxyService : Service() {
         return if (end == -1) stats.substring(start) else stats.substring(start, end)
     }
     
-    private fun parseHumanBytes(s: String): Double {
-        val num = s.replace(Regex("[^0-9.]"), "").toDoubleOrNull() ?: 0.0
-        return when {
-            s.endsWith("TB") -> num * 1024.0 * 1024 * 1024 * 1024
-            s.endsWith("GB") -> num * 1024.0 * 1024 * 1024
-            s.endsWith("MB") -> num * 1024.0 * 1024
-            s.endsWith("KB") -> num * 1024.0
-            else -> num
-        }
-    }
-    
     private fun formatBytes(bytes: Double): String {
         if (bytes < 1024) return "%.0fB".format(bytes)
         if (bytes < 1024 * 1024) return "%.1fKB".format(bytes / 1024)
@@ -531,11 +547,19 @@ class ProxyService : Service() {
     }
 
     private fun stopProxy(finalState: ConnectionState = ConnectionState.STOPPED) {
+        // STOP after a queued START always wins, even while native shutdown is in flight.
+        pendingStart = null
+        restoreJob?.cancel()
+        restoreJob = null
         if (stopInProgress) return
         requested = false
         generation++
         stopInProgress = true
         engineReady = false
+        restartAgain = false
+        recoveryPending = false
+        nextWatchRecovery = 0L
+        wakeJob?.cancel()
         networkJob?.cancel()
         statsJob?.cancel()
         releaseWakeLock()
@@ -545,13 +569,19 @@ class ProxyService : Service() {
         serviceScope.launch {
             lifecycleMutex.withLock {
                 try { withContext(Dispatchers.IO) { NativeProxy.stopProxy() } }
+                catch (e: CancellationException) { throw e }
                 catch (e: Exception) { Log.w(TAG, "Proxy stop failed", e) }
                 catch (e: LinkageError) { Log.w(TAG, "Native library unavailable", e) }
+            }
+            stopInProgress = false
+            pendingStart?.let { start ->
+                pendingStart = null
+                startFromIntent(start)
+                return@launch
             }
             updateRunningState(false)
             // Android may have accepted a new foreground start while native shutdown
             // was running. Leave that command alive until onStartCommand receives it.
-            stopInProgress = false
             if (stopSelfResult(lastDeliveredStartId)) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) stopForeground(STOP_FOREGROUND_REMOVE)
                 else { @Suppress("DEPRECATION") stopForeground(true) }
@@ -668,7 +698,9 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
-        val needsCleanup = requested
+        val needsCleanup = requested || stopInProgress
+        if (requested) _connectionState.value = ConnectionState.STOPPED
+        pendingStart = null
         requested = false
         generation++
         monitor?.stop()
@@ -681,10 +713,10 @@ class ProxyService : Service() {
             updateRunningState(false)
         }
         serviceScope.cancel()
-        // Also cover an unexpected Service destruction while a native start was in flight.
-        if (needsCleanup) CoroutineScope(Dispatchers.IO).launch {
+        // Queue cleanup on the mutex before a replacement Service can start its listener.
+        if (needsCleanup) CoroutineScope(Dispatchers.Main.immediate).launch {
             lifecycleMutex.withLock {
-                runCatching { NativeProxy.stopProxy() }
+                withContext(Dispatchers.IO) { runCatching { NativeProxy.stopProxy() } }
             }
         }
         super.onDestroy()

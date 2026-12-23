@@ -11,6 +11,8 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import java.security.SecureRandom
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
@@ -65,7 +67,8 @@ internal class FreshInstallDefaults(private val context: Context) : DataMigratio
     override suspend fun cleanUp() = Unit
 }
 
-class SettingsStore(private val context: Context) {
+class SettingsStore(context: Context) {
+    private val context = context.applicationContext
 
     companion object {
         const val DEFAULT_DIRECT_DC2_IP = "149.154.167.220"
@@ -80,9 +83,7 @@ class SettingsStore(private val context: Context) {
         val IS_DYNAMIC_COLOR = booleanPreferencesKey("is_dynamic_color")
         val THEME_PALETTE = stringPreferencesKey("theme_palette")
         val IS_DC_AUTO = booleanPreferencesKey("is_dc_auto")
-        val DC1 = stringPreferencesKey("dc1")
         val DC2 = stringPreferencesKey("dc2")
-        val DC3 = stringPreferencesKey("dc3")
         val DC4 = stringPreferencesKey("dc4")
         val PORT = stringPreferencesKey("port")
         val BIND_IP = stringPreferencesKey("bind_ip")
@@ -90,7 +91,6 @@ class SettingsStore(private val context: Context) {
         val CFPROXY_ENABLED = booleanPreferencesKey("cfproxy_enabled")
         val CUSTOM_CF_DOMAIN_ENABLED = booleanPreferencesKey("custom_cf_domain_enabled")
         val CUSTOM_CF_DOMAIN = stringPreferencesKey("custom_cf_domain")
-        val LOG_SHOW_DEBUG = booleanPreferencesKey("log_show_debug")
         val LOG_SHOW_INFO = booleanPreferencesKey("log_show_info")
         val LOG_SHOW_ERROR = booleanPreferencesKey("log_show_error")
         val LOG_SHOW_NULL = booleanPreferencesKey("log_show_null")
@@ -110,36 +110,57 @@ class SettingsStore(private val context: Context) {
         val DIRECT_DC_DEFAULTS_V2_MIGRATED = booleanPreferencesKey("direct_dc_defaults_v2_migrated")
     }
 
-    val engineOptions: Flow<EngineOptions> = context.dataStore.data.map { EngineOptions.fromJson(it[engineKey] ?: "{}") }
-    suspend fun saveEngineOptions(value: EngineOptions) { context.dataStore.edit { it[engineKey] = value.toJson() } }
-    val isReady: Flow<Boolean> = context.dataStore.data.map { true }
-    val isExperimentalMode: Flow<Boolean> = context.dataStore.data.map { it[Keys.IS_EXPERIMENTAL_MODE] ?: false }
+    val engineOptions = context.dataStore.data.map { it[engineKey] }.distinctUntilChanged()
+        .map { EngineOptions.fromJson(it ?: "{}") }
+
+    suspend fun saveEngineOptions(value: EngineOptions) {
+        context.dataStore.edit { it[engineKey] = value.toJson() }
+    }
+
     val themeMode: Flow<String> = context.dataStore.data.map { it[Keys.THEME_MODE] ?: "system" }
     val isDynamicColor: Flow<Boolean> = context.dataStore.data.map { it[Keys.IS_DYNAMIC_COLOR] ?: true }
     val themePalette: Flow<String> = context.dataStore.data.map { it[Keys.THEME_PALETTE] ?: "indigo" }
-    val isDcAuto: Flow<Boolean> = context.dataStore.data.map { it[Keys.IS_DC_AUTO] ?: true }
-    val dc1: Flow<String> = context.dataStore.data.map { it[Keys.DC1] ?: "" }
-    val dc2: Flow<String> = context.dataStore.data.map { it[Keys.DC2] ?: DEFAULT_DIRECT_DC2_IP }
-    val dc3: Flow<String> = context.dataStore.data.map { it[Keys.DC3] ?: "" }
-    val dc4: Flow<String> = context.dataStore.data.map { it[Keys.DC4] ?: DEFAULT_DIRECT_DC4_IP }
-    val dc5: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc5")] ?: "" }
-    val dc203: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc203")] ?: "" }
-    val dc1m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc1m")] ?: "" }
-    val dc2m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc2m")] ?: "" }
-    val dc3m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc3m")] ?: "" }
-    val dc4m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc4m")] ?: "" }
-    val dc5m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc5m")] ?: "" }
-    val dc203m: Flow<String> = context.dataStore.data.map { it[stringPreferencesKey("dc203m")] ?: "" }
-    val port: Flow<String> = context.dataStore.data.map { it[Keys.PORT] ?: "1443" }
-    val bindIp: Flow<String> = context.dataStore.data.map { it[Keys.BIND_IP] ?: "127.0.0.1" }
-    val poolSize: Flow<Int> = context.dataStore.data.map { it[Keys.POOL_SIZE] ?: 4 }
-    val cfproxyEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CFPROXY_ENABLED] ?: true }
-    val customCfDomainEnabled: Flow<Boolean> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN_ENABLED] ?: false }
-    val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
+    internal val connection = context.dataStore.data.map { prefs ->
+        ConnectionSettings(
+            bindIp = prefs[Keys.BIND_IP] ?: "127.0.0.1",
+            port = prefs[Keys.PORT] ?: "1443",
+            poolSize = prefs[Keys.POOL_SIZE] ?: 4,
+            cfEnabled = prefs[Keys.CFPROXY_ENABLED] ?: true,
+            customDomain = if (prefs[Keys.CUSTOM_CF_DOMAIN_ENABLED] == true)
+                prefs[Keys.CUSTOM_CF_DOMAIN].orEmpty().trim() else "",
+            dcAuto = prefs[Keys.IS_DC_AUTO] ?: true,
+            experimental = prefs[Keys.IS_EXPERIMENTAL_MODE] ?: false,
+            addresses = dcKeys.mapValues { (id, key) ->
+                prefs[key] ?: when (id) {
+                    2 -> DEFAULT_DIRECT_DC2_IP
+                    4 -> DEFAULT_DIRECT_DC4_IP
+                    else -> ""
+                }
+            },
+            engineJson = prefs[engineKey] ?: "{}"
+        )
+    }.distinctUntilChanged()
+    val port = connection.map { it.port }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[autoStartOnBootKey] ?: false }
-    val secretKey: Flow<String> = context.privateStore.data.map { it[secretKeyPreference] ?: "" }
+    // Called by the activity, tile and boot receiver. A single DataStore transaction
+    // decides the key even when the first two clients arrive at the same time.
+    internal val secretKey = context.privateStore.data.map { prefs ->
+        validSecret(prefs[secretKeyPreference]) ?: writeSecret(rotate = false)
+    }.distinctUntilChanged()
 
-    val logShowDebug: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_DEBUG] ?: false }
+    private suspend fun writeSecret(rotate: Boolean): String {
+        val saved = context.privateStore.edit { prefs ->
+            val current = validSecret(prefs[secretKeyPreference])
+            if (rotate || current == null) {
+                val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
+                prefs[secretKeyPreference] = bytes.joinToString("") { "%02x".format(it) }
+            }
+        }
+        return requireNotNull(saved[secretKeyPreference])
+    }
+
+    internal suspend fun rotateSecret() { writeSecret(rotate = true) }
+
     val logShowInfo: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_INFO] ?: DEFAULT_LOG_SHOW_INFO }
     val logShowError: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_ERROR] ?: DEFAULT_LOG_SHOW_ERROR }
     val logShowNull: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_NULL] ?: false }
@@ -157,10 +178,6 @@ class SettingsStore(private val context: Context) {
     val updateDialogLastAction: Flow<String> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION] ?: "" }
     val updateDialogLastActionAt: Flow<Long> = context.dataStore.data.map { it[Keys.UPDATE_DIALOG_LAST_ACTION_AT] ?: 0L }
 
-    suspend fun saveSecretKey(key: String) {
-        context.privateStore.edit { it[secretKeyPreference] = key }
-    }
-
     suspend fun saveThemeMode(mode: String) {
         context.dataStore.edit { it[Keys.THEME_MODE] = mode }
     }
@@ -173,9 +190,8 @@ class SettingsStore(private val context: Context) {
         context.dataStore.edit { it[Keys.THEME_PALETTE] = palette }
     }
 
-    suspend fun saveLogFilters(debug: Boolean, info: Boolean, error: Boolean, isNull: Boolean) {
+    suspend fun saveLogFilters(info: Boolean, error: Boolean, isNull: Boolean) {
         context.dataStore.edit {
-            it[Keys.LOG_SHOW_DEBUG] = debug
             it[Keys.LOG_SHOW_INFO] = info
             it[Keys.LOG_SHOW_ERROR] = error
             it[Keys.LOG_SHOW_NULL] = isNull
@@ -239,32 +255,16 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun saveAll(isDcAuto: Boolean, dc1: String, dc2: String, dc3: String, dc4: String, dc5: String, dc203: String,
-                        dc1m: String, dc2m: String, dc3m: String, dc4m: String, dc5m: String, dc203m: String,
-                        isExperimental: Boolean, bindIp: String, port: String, poolSize: Int,
-                        cfproxyEnabled: Boolean, customCfDomainEnabled: Boolean, customCfDomain: String, secretKey: String) {
-        context.dataStore.edit {
-            it[Keys.IS_DC_AUTO] = isDcAuto
-            it[Keys.DC1] = dc1
-            it[Keys.DC2] = dc2
-            it[Keys.DC3] = dc3
-            it[Keys.DC4] = dc4
-            it[stringPreferencesKey("dc5")] = dc5
-            it[stringPreferencesKey("dc203")] = dc203
-            it[stringPreferencesKey("dc1m")] = dc1m
-            it[stringPreferencesKey("dc2m")] = dc2m
-            it[stringPreferencesKey("dc3m")] = dc3m
-            it[stringPreferencesKey("dc4m")] = dc4m
-            it[stringPreferencesKey("dc5m")] = dc5m
-            it[stringPreferencesKey("dc203m")] = dc203m
-            it[Keys.IS_EXPERIMENTAL_MODE] = isExperimental
-            it[Keys.BIND_IP] = bindIp
-            it[Keys.PORT] = port
-            it[Keys.POOL_SIZE] = poolSize
-            it[Keys.CFPROXY_ENABLED] = cfproxyEnabled
-            it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customCfDomainEnabled
-            it[Keys.CUSTOM_CF_DOMAIN] = customCfDomain
+    internal suspend fun saveConnection(value: ConnectionSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.IS_DC_AUTO] = value.dcAuto
+            prefs[Keys.IS_EXPERIMENTAL_MODE] = value.experimental
+            prefs[Keys.BIND_IP] = value.bindIp
+            prefs[Keys.PORT] = value.port
+            prefs[Keys.POOL_SIZE] = value.poolSize
+            prefs[Keys.CFPROXY_ENABLED] = value.cfEnabled
+            for ((id, key) in dcKeys) prefs[key] = value.addresses[id].orEmpty()
+            // Engine, legacy custom domain and the private secret have separate writers.
         }
-        saveSecretKey(secretKey)
     }
 }
