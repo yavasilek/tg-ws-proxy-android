@@ -39,30 +39,39 @@ internal data class TelegramClient(val packageName: String, val label: String) {
 // The default handler of t.me may be a browser, even with Telegram installed.
 // Look up installed clients without disclosing the server or secret.
 @Suppress("DEPRECATION")
-internal fun telegramClients(pm: PackageManager): List<TelegramClient> {
+internal fun telegramClients(pm: PackageManager): List<TelegramClient> = discoverTelegramClients(
+    installedLabel = { name ->
+        pm.getApplicationInfo(name, 0).takeIf { it.enabled }?.loadLabel(pm)?.toString()
+    },
+    proxyHandlers = { probe ->
+        pm.queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY)
+            .map { it.activityInfo }
+            .filter { it.exported && it.enabled && it.applicationInfo.enabled }
+            .distinctBy { it.packageName }
+            .map { TelegramClient(it.packageName, it.applicationInfo.loadLabel(pm).toString()) }
+    },
+)
+
+internal fun discoverTelegramClients(
+    installedLabel: (String) -> String?,
+    proxyHandlers: (Intent) -> List<TelegramClient>,
+): List<TelegramClient> {
     val installed = telegramPackages.mapNotNull { name ->
         try {
-            val info = pm.getApplicationInfo(name, 0)
-            if (info.enabled) TelegramClient(name, info.loadLabel(pm).toString()) else null
+            installedLabel(name)?.let { TelegramClient(name, it) }
         } catch (_: PackageManager.NameNotFoundException) {
             null
         } catch (_: SecurityException) {
             null
         }
     }
-    if (installed.isNotEmpty()) return installed
-
-    // An unlisted fork must be selected explicitly, even when it is the only match.
-    val probe = Intent(Intent.ACTION_VIEW, NATIVE_PROXY.toUri())
-    return try {
-        pm.queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY)
-            .map { it.activityInfo }
-            .filter { it.exported && it.enabled && it.applicationInfo.enabled }
-            .distinctBy { it.packageName }
-            .map { TelegramClient(it.packageName, it.applicationInfo.loadLabel(pm).toString()) }
+    // Keep forks selectable alongside official clients. Query only the keyless native URI.
+    val handlers = try {
+        proxyHandlers(Intent(Intent.ACTION_VIEW, NATIVE_PROXY.toUri()))
     } catch (_: SecurityException) {
         emptyList()
     }
+    return (installed + handlers).distinctBy { it.packageName }
 }
 
 internal fun List<TelegramClient>.automaticClient() = singleOrNull()?.takeIf { it.known }
