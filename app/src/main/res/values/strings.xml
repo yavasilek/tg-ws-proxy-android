@@ -25,7 +25,7 @@
     <string name="media_dcs">Media data centers</string>
     <string name="experimental_mode">Experimental mode</string>
     <string name="done">Done</string>
-    <string name="telegram_not_found">Could not open Telegram. Copy the link and open it in Telegram.</string>
+    <string name="telegram_not_found">Could not open Telegram. Copy the link.</string>
     <string name="other_client_warning">These apps handle Telegram links. The selected app will receive your proxy secret. Only choose a client you trust.</string>
     <string name="event_log">Event log</string>
     <string name="clear">Clear</string>

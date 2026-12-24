@@ -25,7 +25,7 @@
     <string name="media_dcs">Медиа датацентры</string>
     <string name="experimental_mode">Экспериментальный режим</string>
     <string name="done">Готово</string>
-    <string name="telegram_not_found">Не удалось открыть Telegram. Скопируйте ссылку и откройте её в Telegram.</string>
+    <string name="telegram_not_found">Telegram не открылся. Скопируйте ссылку.</string>
     <string name="other_client_warning">Эти приложения принимают ссылки Telegram. Выбранное приложение получит секрет прокси. Выберите только тот клиент, которому доверяете.</string>
     <string name="event_log">Лог событий</string>
     <string name="clear">Очистить</string>
