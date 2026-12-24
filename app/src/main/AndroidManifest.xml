@@ -13,7 +13,13 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tg" android:host="proxy" />
+        </intent>
         <package android:name="org.telegram.messenger" />
+        <package android:name="org.telegram.messenger.web" />
+        <package android:name="org.telegram.messenger.beta" />
         <package android:name="com.radolyn.ayugram" />
         <package android:name="com.exteragram.messenger" />
         <package android:name="org.telegram.plus" />

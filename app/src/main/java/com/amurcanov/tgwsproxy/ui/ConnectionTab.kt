@@ -3,8 +3,6 @@ package com.amurcanov.tgwsproxy.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
-import androidx.core.net.toUri
 import android.os.Build
 import android.os.PersistableBundle
 import android.text.format.DateUtils
@@ -131,7 +129,46 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit, onAp
     )
     val mutedLogo = remember { ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(0.1f) }) }
     val logoScale = animateFloatAsState(if (active) 1f else 0.90f, label = "logo_scale")
-    var choosingClient by remember { mutableStateOf(false) }
+    var choosingClient by remember(proxyUrl, isRunning) { mutableStateOf(false) }
+    var clients by remember(proxyUrl, isRunning) { mutableStateOf(emptyList<TelegramClient>()) }
+    if (choosingClient && proxyUrl != null && isRunning) {
+        LaunchedEffect(proxyUrl) {
+            val matches = withContext(Dispatchers.IO) { telegramClients(context.packageManager) }
+            choosingClient = false
+            if (!ProxyService.isRunning.value) return@LaunchedEffect
+            val client = matches.automaticClient()
+            when {
+                client != null -> client.applyProxy(context, proxyUrl)
+                matches.isEmpty() -> Toast.makeText(context, R.string.telegram_not_found, Toast.LENGTH_LONG).show()
+                else -> clients = matches
+            }
+        }
+    }
+    if (clients.isNotEmpty() && proxyUrl != null && isRunning) {
+        AlertDialog(
+            onDismissRequest = { clients = emptyList() },
+            title = { Text(stringResource(R.string.choose_client)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    if (clients.any { !it.known }) Text(stringResource(R.string.other_client_warning))
+                    clients.forEach { client ->
+                        TextButton(onClick = {
+                            clients = emptyList()
+                            if (ProxyService.isRunning.value) client.applyProxy(context, proxyUrl)
+                        }, modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.fillMaxWidth()) {
+                                Text(client.label, maxLines = 1)
+                                Text(client.packageName, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { clients = emptyList() }) { Text(stringResource(android.R.string.cancel)) }
+            }
+        )
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -193,13 +230,7 @@ fun ConnectionTab(settingsStore: SettingsStore, onOpenSettings: () -> Unit, onAp
             } else {
                 OutlinedButton(
                     enabled = isRunning && proxyUrl != null && !choosingClient,
-                    onClick = {
-                        if (proxyUrl != null) scope.launch {
-                            choosingClient = true
-                            try { applyToTelegramPackages(context, proxyUrl) }
-                            finally { choosingClient = false }
-                        }
-                    },
+                    onClick = { choosingClient = true },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
                 ) { Text(stringResource(R.string.apply_in_telegram)) }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -244,52 +275,5 @@ internal fun proxyLinkClipboardClip(url: String): ClipData = ClipData.newPlainTe
         description.extras = PersistableBundle().apply {
             putBoolean("android.content.extra.IS_SENSITIVE", true)
         }
-    }
-}
-
-private val telegramPackages = listOf(
-    "org.telegram.messenger",
-    "com.radolyn.ayugram",
-    "com.exteragram.messenger",
-    "org.telegram.plus",
-    "ir.ilmili.telegraph",
-    "org.telegram.BifToGram",
-    "tw.nekomimi.nekogram",
-    "xyz.nextalone.nagram",
-    "uz.unnarsx.cherrygram",
-    "org.telegram.mdgram",
-    "org.forkclient.messenger.beta",
-    "app.nicegram",
-    "top.qwq2333.nullgram",
-    "com.iMe.android",
-    "ru.dahl.messenger",
-    "com.scriptsaz.litegram",
-    "org.thunderdog.challegram"
-)
-
-private suspend fun applyToTelegramPackages(context: Context, url: String) {
-    // Resolve the URL without the key. Only pass the full link to a selected Telegram client.
-    val packages = withContext(Dispatchers.IO) {
-        val probe = Intent(Intent.ACTION_VIEW, "https://t.me/proxy".toUri())
-        @Suppress("DEPRECATION")
-        context.packageManager.queryIntentActivities(probe, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
-            .map { it.activityInfo.packageName }.toSet().intersect(telegramPackages.toSet())
-    }
-    if (packages.isEmpty()) {
-        Toast.makeText(context, R.string.telegram_not_found, Toast.LENGTH_SHORT).show()
-        return
-    }
-    if (!ProxyService.isRunning.value) return
-    val intents = packages.map { Intent(Intent.ACTION_VIEW, url.toUri()).setPackage(it) }
-    val target = if (intents.size == 1) intents.first() else
-        Intent.createChooser(intents.first(), context.getString(R.string.choose_client)).apply {
-            putExtra(Intent.EXTRA_INITIAL_INTENTS, intents.drop(1).toTypedArray())
-        }
-    try {
-        context.startActivity(target)
-    } catch (_: android.content.ActivityNotFoundException) {
-        Toast.makeText(context, R.string.telegram_not_found, Toast.LENGTH_SHORT).show()
-    } catch (_: SecurityException) {
-        Toast.makeText(context, R.string.client_open_failed, Toast.LENGTH_SHORT).show()
     }
 }
