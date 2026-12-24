@@ -169,7 +169,7 @@ pub fn is_media_int(b: bool) -> i32 {
 
 // ---------------------------------------------------------------------------
 // WsPool — порт proxy/pool.py::_WsPool
-// refilling-backoff (1s..3600s), rotation протухших, fronting-first.
+// Refill only on authenticated demand. Expiry never initiates network I/O.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,14 +184,46 @@ pub struct PoolEntry {
     pub created: f64, // monotonic, как time.monotonic() в оригинале
 }
 
+// A cold, requested DC gets a short chance to use the preferred transport.
+// Failed or throttled refills never hold up the fallback path.
+const COLD_WS_WAIT: Duration = Duration::from_millis(250);
+
 struct SlotState {
+    ready: tokio::sync::Notify,
     queue: Mutex<VecDeque<PoolEntry>>,
     refilling: AtomicI32,
 }
 
+impl SlotState {
+    async fn take_ready(&self) -> Option<RawWebSocket> {
+        loop {
+            let entry = self.queue.lock().await.pop_front()?;
+            if now_monotonic() - entry.created < WS_POOL_REUSE_MAX_AGE
+                && !entry.ws.transport_stale().await
+            {
+                return Some(entry.ws);
+            }
+        }
+    }
+
+    async fn take_after_refill(
+        &self,
+        ready: impl std::future::Future<Output = ()>,
+    ) -> Option<RawWebSocket> {
+        // The first connection may already have arrived before we started waiting.
+        if let Some(ws) = self.take_ready().await {
+            return Some(ws);
+        }
+        if self.refilling.load(Ordering::Acquire) != 0 {
+            let _ = tokio::time::timeout(COLD_WS_WAIT, ready).await;
+        }
+        self.take_ready().await
+    }
+}
+
 pub struct WsPool {
     slots: Mutex<HashMap<DcSlot, Arc<SlotState>>>,
-    rotating: Mutex<HashSet<DcSlot>>,
+    expiring: Mutex<HashSet<DcSlot>>,
     refill_failures: Mutex<HashMap<DcSlot, (u32, f64)>>,
     tasks: Mutex<JoinSet<()>>,
     cancel_token: CancellationToken,
@@ -201,7 +233,7 @@ impl WsPool {
     pub fn new(cancel_token: CancellationToken) -> WsPool {
         WsPool {
             slots: Mutex::new(HashMap::new()),
-            rotating: Mutex::new(HashSet::new()),
+            expiring: Mutex::new(HashSet::new()),
             refill_failures: Mutex::new(HashMap::new()),
             tasks: Mutex::new(JoinSet::new()),
             cancel_token,
@@ -213,6 +245,7 @@ impl WsPool {
         map.entry(slot)
             .or_insert_with(|| {
                 Arc::new(SlotState {
+                    ready: tokio::sync::Notify::new(),
                     queue: Mutex::new(VecDeque::with_capacity(16)),
                     refilling: AtomicI32::new(0),
                 })
@@ -237,37 +270,17 @@ impl WsPool {
             is_media: is_media_int(is_media),
         };
         let state = self.get_slot(slot).await;
-        let now = now_monotonic();
-
-        let mut ws: Option<RawWebSocket> = None;
-        {
-            let mut q = state.queue.lock().await;
-            while let Some(entry) = q.pop_front() {
-                let age = now - entry.created;
-                if age > WS_POOL_REUSE_MAX_AGE || entry.ws.is_closed() {
-                    continue;
-                }
-                STATS.pool_hits.fetch_add(1, Ordering::Relaxed);
-                ldebug!(
-                    "WS pool hit DC{}{} (age={:.1}s, left={})",
-                    dc,
-                    if is_media { "m" } else { "" },
-                    age,
-                    q.len()
-                );
-                ws = Some(entry.ws);
-                break;
-            }
-            if ws.is_none() {
-                STATS.pool_misses.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        if ws.is_some() {
+        let ready = state.ready.notified();
+        if let Some(ws) = state.take_ready().await {
+            STATS.pool_hits.fetch_add(1, Ordering::Relaxed);
             self.report_success(dc, is_media, is_test).await;
+            self.schedule_refill(slot, target_ip, domains, false).await;
+            return Some(ws);
         }
-        self.schedule_refill(slot, target_ip, domains).await;
-        ws
+
+        STATS.pool_misses.fetch_add(1, Ordering::Relaxed);
+        self.schedule_refill(slot, target_ip, domains, true).await;
+        state.take_after_refill(ready).await
     }
 
     async fn schedule_refill(
@@ -275,12 +288,11 @@ impl WsPool {
         slot: DcSlot,
         target_ip: String,
         domains: Vec<String>,
+        cold: bool,
     ) {
         if POOL_SIZE.load(Ordering::Relaxed) <= 0 || self.cancel_token.is_cancelled() {
             return;
         }
-        self.schedule_rotation(slot, target_ip.clone(), domains.clone())
-            .await;
         // Backoff как в оригинале: не раньше _refill_after.
         {
             let failures = self.refill_failures.lock().await;
@@ -304,25 +316,35 @@ impl WsPool {
         }
         while tasks.try_join_next().is_some() {}
         let pool = self.clone();
-        spawn_refill_task(&mut tasks, pool, slot, state, target_ip, domains);
+        // Construct the guard before spawning so even cancellation before first poll
+        // releases the single-flight flag.
+        let guard = RefillGuard { state };
+        tasks.spawn(async move {
+            pool.refill(slot, guard, target_ip, domains, cold).await;
+        });
     }
 
     async fn refill(
         self: Arc<Self>,
         slot: DcSlot,
-        state: Arc<SlotState>,
+        guard: RefillGuard,
         target_ip: String,
         domains: Vec<String>,
+        cold: bool,
     ) {
-        let _guard = RefillGuard {
-            state: state.clone(),
-        };
+        let state = &guard.state;
         let cur_len = state.queue.lock().await.len();
         let pool_sz = POOL_SIZE.load(Ordering::Relaxed).max(0) as usize;
         if cur_len >= pool_sz || pool_sz == 0 {
             return;
         }
-        let needed = pool_sz - cur_len;
+        // Allow one spare on a cold DC. Only sustained demand (a pool hit)
+        // fills the configured pool for bursts of parallel media requests.
+        let needed = if cold {
+            (pool_sz - cur_len).min(2)
+        } else {
+            pool_sz - cur_len
+        };
 
         let mut handles = JoinSet::new();
         for _ in 0..needed {
@@ -345,6 +367,7 @@ impl WsPool {
                 if !self.cancel_token.is_cancelled() && q.len() < 16 {
                     q.push_back(PoolEntry { ws, created: now });
                     connected += 1;
+                    state.ready.notify_waiters();
                 }
             }
         }
@@ -355,7 +378,7 @@ impl WsPool {
         if connected > 0 {
             self.report_success(slot.dc, slot.is_media != 0, slot.is_test)
                 .await;
-            self.schedule_rotation(slot, target_ip, domains).await;
+            self.schedule_expiry(slot, state.clone()).await;
         } else {
             // Экспоненциальный backoff 1s..3600s как в оригинале.
             let mut failures = self.refill_failures.lock().await;
@@ -366,7 +389,7 @@ impl WsPool {
             failures.insert(slot, (count, now_monotonic() + delay));
             drop(failures);
             linfo!(
-                "WS pool refill failed for DC{}{}, retry in {:.0}s",
+                "WS pool refill failed for DC{}{}, backoff {:.0}s",
                 slot.dc,
                 if slot.is_media != 0 { "m" } else { "" },
                 delay
@@ -389,126 +412,37 @@ impl WsPool {
         self.refill_failures.lock().await.remove(&slot);
     }
 
-    async fn schedule_rotation(
-        self: &Arc<Self>,
-        slot: DcSlot,
-        target_ip: String,
-        domains: Vec<String>,
-    ) {
+    async fn schedule_expiry(self: &Arc<Self>, slot: DcSlot, state: Arc<SlotState>) {
         let mut tasks = self.tasks.lock().await;
-        if self.cancel_token.is_cancelled() || !self.rotating.lock().await.insert(slot) {
+        if self.cancel_token.is_cancelled() || !self.expiring.lock().await.insert(slot) {
             return;
         }
-        while tasks.try_join_next().is_some() {}
         let pool = self.clone();
-        let cancel = self.cancel_token.clone();
-        spawn_rotate_task(&mut tasks, pool, slot, target_ip, domains, cancel);
+        tasks.spawn(async move {
+            pool.expire(slot, state, WS_POOL_REUSE_MAX_AGE).await;
+        });
     }
 
-    async fn rotate(
-        self: Arc<Self>,
-        slot: DcSlot,
-        target_ip: String,
-        domains: Vec<String>,
-        cancel: CancellationToken,
-    ) {
+    // At most one deadline per nonempty DC queue. No polling or automatic retries.
+    async fn expire(&self, slot: DcSlot, state: Arc<SlotState>, max_age: f64) {
         loop {
-            // Спим до ближайшего протухания, но не реже CHECK_INTERVAL.
-            let sleep_dur = {
-                let map = self.slots.lock().await;
-                match map.get(&slot) {
-                    Some(state) => {
-                        let q = state.queue.lock().await;
-                        if q.is_empty() {
-                            None
-                        } else {
-                            let now = now_monotonic();
-                            let min_expires = q
-                                .iter()
-                                .map(|e| e.created + WS_POOL_REUSE_MAX_AGE)
-                                .fold(f64::INFINITY, f64::min);
-                            Some((min_expires - now).clamp(0.0, WS_POOL_CHECK_INTERVAL))
-                        }
-                    }
-                    None => None,
-                }
-            };
-            let sleep_dur = match sleep_dur {
-                Some(d) => d,
-                None => WS_POOL_CHECK_INTERVAL,
+            let wait = {
+                let mut entries = state.queue.lock().await;
+                let now = now_monotonic();
+                entries.retain(|entry| now - entry.created < max_age);
+                let Some(first) = entries.front() else {
+                    // Keep the queue locked until release so that a concurrent
+                    // insertion will always schedule its own expiry.
+                    self.expiring.lock().await.remove(&slot);
+                    return;
+                };
+                Duration::from_secs_f64((first.created + max_age - now).max(0.001))
             };
             tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs_f64(sleep_dur)) => {}
-            }
-
-            let now = now_monotonic();
-            let expired_count: usize;
-            let ready_count: usize;
-            {
-                let map = self.slots.lock().await;
-                let state = match map.get(&slot) {
-                    Some(s) => s.clone(),
-                    None => break,
-                };
-                let mut q = state.queue.lock().await;
-                let mut ready = VecDeque::with_capacity(q.len());
-                let before = q.len();
-                while let Some(e) = q.pop_front() {
-                    if now - e.created < WS_POOL_REUSE_MAX_AGE && !e.ws.is_closed() {
-                        ready.push_back(e);
-                    }
-                }
-                *q = ready;
-                ready_count = q.len();
-                expired_count = before - ready_count;
-            }
-            if expired_count > 0 {
-                ldebug!(
-                    "WS pool rotated DC{}{}: {} stale, {} ready",
-                    slot.dc,
-                    if slot.is_media != 0 { "m" } else { "" },
-                    expired_count,
-                    ready_count
-                );
-            }
-            let pool_sz = POOL_SIZE.load(Ordering::Relaxed).max(0) as usize;
-            if ready_count < pool_sz {
-                self.schedule_refill(slot, target_ip.clone(), domains.clone())
-                    .await;
+                _ = self.cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
             }
         }
-        self.rotating.lock().await.remove(&slot);
-    }
-
-    pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
-        let mut destinations = HashMap::<(i32, bool), String>::new();
-        for (&dc, target) in dc_opt_map {
-            if target.is_empty() {
-                continue;
-            }
-            if dc > 0 {
-                destinations.insert((dc, false), target.clone());
-                destinations.insert((dc, true), dc_opt_map.get(&(-dc)).unwrap_or(target).clone());
-            } else {
-                destinations.insert((-dc, true), target.clone());
-            }
-        }
-        let ndcs = destinations
-            .keys()
-            .map(|(dc, _)| *dc)
-            .collect::<HashSet<_>>()
-            .len();
-        for ((dc, is_media), target_ip) in destinations {
-            let slot = DcSlot {
-                dc,
-                is_media: is_media_int(is_media),
-                is_test: FORCE_TEST_DC.load(Ordering::Relaxed),
-            };
-            self.schedule_refill(slot, target_ip, ws_domains(dc, is_media))
-                .await;
-        }
-        linfo!("WS pool warmup started for {} DC(s)", ndcs);
     }
 
     pub async fn idle_count(&self) -> usize {
@@ -522,16 +456,12 @@ impl WsPool {
 
     pub async fn close_all(&self) {
         self.tasks.lock().await.shutdown().await;
-        let map = self.slots.lock().await;
-        for s in map.values() {
-            s.queue.lock().await.clear();
-        }
+        self.slots.lock().await.clear();
+        self.expiring.lock().await.clear();
     }
 
     pub async fn reset(&self) {
         self.close_all().await;
-        self.slots.lock().await.clear();
-        self.rotating.lock().await.clear();
         self.refill_failures.lock().await.clear();
         set_ws_pool_fronting_first(true);
     }
@@ -543,38 +473,9 @@ struct RefillGuard {
 }
 impl Drop for RefillGuard {
     fn drop(&mut self) {
-        self.state.refilling.store(0, Ordering::SeqCst);
+        self.state.refilling.store(0, Ordering::Release);
+        self.state.ready.notify_waiters();
     }
-}
-
-// Синхронные спавн-хелперы: разрывают цикл типов async-future
-// (schedule_refill → refill → schedule_rotation → rotate → schedule_refill),
-// о который спотыкается rustc (E0391). Sync-fn не вкладывает future одной
-// async-функции в другую — внутри только JoinHandle.
-fn spawn_refill_task(
-    tasks: &mut JoinSet<()>,
-    pool: Arc<WsPool>,
-    slot: DcSlot,
-    state: Arc<SlotState>,
-    target_ip: String,
-    domains: Vec<String>,
-) {
-    tasks.spawn(async move {
-        pool.refill(slot, state, target_ip, domains).await;
-    });
-}
-
-fn spawn_rotate_task(
-    tasks: &mut JoinSet<()>,
-    pool: Arc<WsPool>,
-    slot: DcSlot,
-    target_ip: String,
-    domains: Vec<String>,
-    cancel: CancellationToken,
-) {
-    tasks.spawn(async move {
-        pool.rotate(slot, target_ip, domains, cancel).await;
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +491,7 @@ pub struct CfWorkerEntry {
 pub struct CfWorkerPool {
     idle: Mutex<HashMap<i32, VecDeque<CfWorkerEntry>>>,
     refilling: Mutex<HashMap<i32, tokio::task::JoinHandle<()>>>,
-    rotating: Mutex<HashMap<i32, tokio::task::JoinHandle<()>>>,
+    expiring: Mutex<HashMap<i32, tokio::task::JoinHandle<()>>>,
     refill_failures: Mutex<HashMap<i32, CfRefillBackoff>>,
     exhausted_until: Arc<Mutex<HashMap<String, f64>>>,
     prefer_tls: AtomicBool,
@@ -610,7 +511,6 @@ type CfTestConnector = Arc<
 
 struct CfWorkerTiming {
     max_age: f64,
-    check_interval: Duration,
     backoff_initial: f64,
     backoff_max: f64,
 }
@@ -641,14 +541,13 @@ impl CfWorkerPool {
         CfWorkerPool {
             idle: Mutex::new(HashMap::new()),
             refilling: Mutex::new(HashMap::new()),
-            rotating: Mutex::new(HashMap::new()),
+            expiring: Mutex::new(HashMap::new()),
             refill_failures: Mutex::new(HashMap::new()),
             exhausted_until,
             prefer_tls: AtomicBool::new(true),
             cancel_token,
             timing: CfWorkerTiming {
                 max_age: CF_WORKER_POOL_MAX_AGE,
-                check_interval: Duration::from_secs(5),
                 backoff_initial: 1.0,
                 backoff_max: 3600.0,
             },
@@ -660,8 +559,7 @@ impl CfWorkerPool {
     pub async fn get(
         self: &Arc<Self>,
         dc: i32,
-        fallback_dst: String,
-        worker_domains: Vec<String>,
+        worker_domains: &[String],
     ) -> Option<(RawWebSocket, String)> {
         if POOL_SIZE.load(Ordering::Relaxed) <= 0
             || worker_domains.is_empty()
@@ -692,24 +590,13 @@ impl CfWorkerPool {
                     e.worker_domain,
                     now - e.created
                 );
-                self.schedule_refill(dc, fallback_dst, worker_domains).await;
                 Some((e.ws, e.worker_domain))
             }
             None => {
                 STATS.cf_pool_misses.fetch_add(1, Ordering::Relaxed);
-                self.schedule_refill(dc, fallback_dst, worker_domains).await;
                 None
             }
         }
-    }
-
-    async fn schedule_refill(
-        self: &Arc<Self>,
-        dc: i32,
-        fallback_dst: String,
-        worker_domains: Vec<String>,
-    ) {
-        self.refill_now(dc, fallback_dst, worker_domains).await;
     }
 
     pub async fn refill_now(
@@ -724,17 +611,6 @@ impl CfWorkerPool {
         {
             return;
         }
-        {
-            let mut rotating = self.rotating.lock().await;
-            rotating.entry(dc).or_insert_with(|| {
-                spawn_cf_rotation(
-                    self.clone(),
-                    dc,
-                    fallback_dst.clone(),
-                    worker_domains.clone(),
-                )
-            });
-        }
         let now = now_monotonic();
         if self.next_worker_retry(&worker_domains, now).await.is_some()
             || self
@@ -747,9 +623,12 @@ impl CfWorkerPool {
             return;
         }
         let mut refilling = self.refilling.lock().await;
-        refilling
-            .entry(dc)
-            .or_insert_with(|| spawn_cf_refill(self.clone(), dc, fallback_dst, worker_domains));
+        refilling.entry(dc).or_insert_with(|| {
+            let pool = self.clone();
+            tokio::spawn(async move {
+                pool.refill(dc, fallback_dst, worker_domains).await;
+            })
+        });
     }
 
     async fn refill(self: Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
@@ -781,6 +660,7 @@ impl CfWorkerPool {
                             worker_domain: domain,
                         });
                     self.refill_failures.lock().await.remove(&dc);
+                    self.schedule_expiry(dc).await;
                     ldebug!("CF worker pool refilled DC{}: ready", dc);
                 }
             } else if !self.cancel_token.is_cancelled() {
@@ -796,7 +676,7 @@ impl CfWorkerPool {
                         .or_default()
                         .failed(now, self.timing.backoff_initial, self.timing.backoff_max);
                     ldebug!(
-                        "CF worker pool refill failed for DC{}, retry in {:.0}s",
+                        "CF worker pool refill failed for DC{}, backoff {:.0}s",
                         dc,
                         delay
                     );
@@ -806,54 +686,23 @@ impl CfWorkerPool {
         self.refilling.lock().await.remove(&dc);
     }
 
-    async fn rotate(self: Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
-        loop {
-            if self.cancel_token.is_cancelled() || POOL_SIZE.load(Ordering::Relaxed) <= 0 {
-                break;
-            }
-            let now = now_monotonic();
-            let mut sleep = self.timing.check_interval.as_secs_f64();
-            let mut stale = Vec::new();
-            let count = {
-                let mut idle = self.idle.lock().await;
-                let bucket = idle.entry(dc).or_default();
-                let mut ready = VecDeque::new();
-                while let Some(entry) = bucket.pop_front() {
-                    let remaining = entry.created + self.timing.max_age - now;
-                    if remaining <= 0.0 || entry.ws.transport_stale().await {
-                        stale.push(entry.ws);
-                    } else {
-                        sleep = sleep.min(remaining);
-                        ready.push_back(entry);
-                    }
-                }
-                *bucket = ready;
-                bucket.len()
-            };
-            for ws in stale {
-                ws.close().await;
-            }
-            if count < CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize)
-            {
-                let now = now_monotonic();
-                if let Some(retry) = self.next_worker_retry(&worker_domains, now).await {
-                    sleep = retry - now;
-                } else {
-                    self.refill_now(dc, fallback_dst.clone(), worker_domains.clone())
-                        .await;
-                    if let Some(state) = self.refill_failures.lock().await.get(&dc) {
-                        if state.retry_at > now {
-                            sleep = sleep.min(state.retry_at - now);
-                        }
-                    }
-                }
-            }
+    // Workers have one spare per DC. Its deadline only drops the socket,
+    // never dials a replacement. Cancel the old deadline on a subsequent fill.
+    async fn schedule_expiry(self: &Arc<Self>, dc: i32) {
+        let pool = self.clone();
+        let cutoff = now_monotonic();
+        let task = tokio::spawn(async move {
             tokio::select! {
-                _ = self.cancel_token.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs_f64(sleep.max(0.001))) => {},
+                _ = pool.cancel_token.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs_f64(pool.timing.max_age)) => {}
             }
+            if let Some(entries) = pool.idle.lock().await.get_mut(&dc) {
+                entries.retain(|entry| entry.created > cutoff);
+            }
+        });
+        if let Some(prior) = self.expiring.lock().await.insert(dc, task) {
+            prior.abort();
         }
-        self.rotating.lock().await.remove(&dc);
     }
 
     async fn connect_one(
@@ -957,30 +806,6 @@ impl CfWorkerPool {
         lwarn!("CF worker paused for {:.0}s: {}", delay.ceil(), reason);
     }
 
-    pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
-        let worker_domains = CF_WORKER_DOMAINS.read().clone();
-        if worker_domains.is_empty() || POOL_SIZE.load(Ordering::Relaxed) <= 0 {
-            return;
-        }
-        // CF worker греем только для DC, которых НЕТ в прямых редиректах.
-        let fallbacks: Vec<(i32, String)> = DC_DEFAULT_IPS
-            .iter()
-            .filter(|(dc, _)| !dc_opt_map.contains_key(dc))
-            .map(|(dc, ip)| (*dc, ip.to_string()))
-            .collect();
-        if fallbacks.is_empty() {
-            return;
-        }
-        for (dc, fallback_dst) in &fallbacks {
-            self.refill_now(*dc, fallback_dst.clone(), worker_domains.clone())
-                .await;
-        }
-        linfo!(
-            "CF worker pool warmup started for {} DC(s)",
-            fallbacks.len()
-        );
-    }
-
     pub async fn close_all(&self) {
         self.reset().await;
     }
@@ -993,19 +818,6 @@ impl CfWorkerPool {
     }
 
     async fn close_connections(&self, graceful: bool) {
-        let rotations: Vec<_> = self
-            .rotating
-            .lock()
-            .await
-            .drain()
-            .map(|(_, task)| task)
-            .collect();
-        for task in &rotations {
-            task.abort();
-        }
-        for task in rotations {
-            let _ = task.await;
-        }
         let refills: Vec<_> = self
             .refilling
             .lock()
@@ -1017,6 +829,18 @@ impl CfWorkerPool {
             task.abort();
         }
         for task in refills {
+            let _ = task.await;
+        }
+        // Stop all producers first. None can register another expiry after this.
+        let expiries: Vec<_> = self
+            .expiring
+            .lock()
+            .await
+            .drain()
+            .map(|(_, task)| task)
+            .collect();
+        for task in expiries {
+            task.abort();
             let _ = task.await;
         }
         let entries: Vec<_> = self
@@ -1032,28 +856,6 @@ impl CfWorkerPool {
             }
         }
     }
-}
-
-fn spawn_cf_refill(
-    pool: Arc<CfWorkerPool>,
-    dc: i32,
-    dst: String,
-    domains: Vec<String>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        pool.refill(dc, dst, domains).await;
-    })
-}
-
-fn spawn_cf_rotation(
-    pool: Arc<CfWorkerPool>,
-    dc: i32,
-    dst: String,
-    domains: Vec<String>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        pool.rotate(dc, dst, domains).await;
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,9 +888,12 @@ impl ProxyPools {
         }
     }
 
-    pub async fn warmup(&self, dc_opt_map: &HashMap<i32, String>) {
-        self.ws.warmup(dc_opt_map).await;
-        self.cf_worker.warmup(dc_opt_map).await;
+    /// Called by the accept loop only after every client task has finished.
+    /// Keep network health and quota backoff, but release all idle transports.
+    async fn release_idle(&self) {
+        self.ws.close_all().await;
+        self.cf_worker.close_connections(false).await;
+        self.h2.release_idle().await;
     }
 
     pub(crate) fn cf_probe_uses_tls(&self) -> bool {
@@ -1209,6 +1014,7 @@ pub async fn bridge_ws<R, W>(
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
     let dc_tag = format!("DC{}{}", dc, if is_media { "m" } else { "" });
+    ws.enable_active_keepalive();
     let ws = Arc::new(ws);
     let cancel = cancel_token.child_token();
     let start = now_monotonic();
@@ -1749,10 +1555,7 @@ where
         let pooled = if is_test {
             None
         } else {
-            pools
-                .cf_worker
-                .get(dc, fallback_dst.clone(), worker_domains.clone())
-                .await
+            pools.cf_worker.get(dc, &worker_domains).await
         };
         let worker_ws = if let Some((ws, worker_domain)) = pooled {
             linfo!(
@@ -1782,6 +1585,14 @@ where
                 return false;
             };
             if init.is_ok() {
+                // A miss already caused a foreground dial. Reserve one spare only
+                // after that route succeeded, never alongside a failing request.
+                if !is_test {
+                    pools
+                        .cf_worker
+                        .refill_now(dc, fallback_dst.clone(), worker_domains)
+                        .await;
+                }
                 STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
                 STATS.record_upstream_route(if ws.secure {
                     UpstreamRoute::WorkerTls
@@ -2278,18 +2089,10 @@ pub(crate) async fn run_proxy(
     }
 
     TCP_BACKOFF.lock().clear();
-    let mut background = JoinSet::new();
     let masking_domain = FAKE_TLS_DOMAIN.read().clone();
     tokio::select! { _=cancel_root.cancelled()=>return Ok(()), _=faketls::profile_masking_site(&masking_domain)=>{} }
 
     let mut network = current_network.lock().clone();
-    let warmup_pools = |pools: Arc<ProxyPools>| {
-        let map = dc_opt_map.clone();
-        async move { pools.warmup(&map).await }
-    };
-    let mut warmup = JoinSet::new();
-    warmup.spawn(warmup_pools(network.pools.clone()));
-
     linfo!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     linfo!("  TG WS Proxy запущен");
     linfo!("  Target DC IPs:");
@@ -2316,21 +2119,6 @@ pub(crate) async fn run_proxy(
         linfo!("  Fake TLS:      {}", FAKE_TLS_DOMAIN.read().clone());
     }
 
-    let cancel_stats = cancel_root.clone();
-    background.spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = cancel_stats.cancelled() => return,
-                _ = interval.tick() => {
-                    linfo!(" {}", STATS.summary_ru());
-                }
-            }
-        }
-    });
-
     let mut clients = JoinSet::new();
     accepting.store(true, Ordering::Release);
     loop {
@@ -2346,7 +2134,6 @@ pub(crate) async fn run_proxy(
                 accepting.store(false, Ordering::Release);
                 network.cancel.cancel();
                 clients.shutdown().await;
-                warmup.shutdown().await;
                 network.pools.close_for_network_change().await;
                 if cancel_root.is_cancelled() {
                     break;
@@ -2359,12 +2146,15 @@ pub(crate) async fn run_proxy(
 
                 network = network.next(&cancel_root);
                 *current_network.lock() = network.clone();
-                warmup.spawn(warmup_pools(network.pools.clone()));
                 accepting.store(true, Ordering::Release);
                 linfo!("Refreshed proxy connections after Android network change");
                 let _ = complete.send(());
             }
-            _=clients.join_next(),if !clients.is_empty()=>{},
+            _ = clients.join_next(), if !clients.is_empty() => {
+                if clients.is_empty() {
+                    network.pools.release_idle().await;
+                }
+            },
             accept = listener.accept(), if clients.len() < MAX_CLIENTS => {
                 match accept {
                     Ok((conn, _)) => {
@@ -2389,8 +2179,6 @@ pub(crate) async fn run_proxy(
     drop(listener);
     cancel_root.cancel();
     while clients.join_next().await.is_some() {}
-    warmup.shutdown().await;
-    background.shutdown().await;
     network.pools.close_all().await;
     Ok(())
 }
@@ -2437,7 +2225,6 @@ mod fallback_regression_tests {
         results: Vec<Option<(RawWebSocket, String)>>,
     ) -> (CfWorkerPool, Arc<std::sync::atomic::AtomicUsize>) {
         let mut pool = CfWorkerPool::new(CancellationToken::new());
-        pool.timing.check_interval = Duration::from_millis(5);
         pool.timing.backoff_initial = 0.03;
         let results = Arc::new(Mutex::new(VecDeque::from(results)));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2473,91 +2260,158 @@ mod fallback_regression_tests {
     }
 
     #[tokio::test]
-    async fn failed_worker_warmup_recovers_without_client_requests() {
+    async fn failed_worker_refill_waits_for_new_demand_after_backoff() {
         let (ready, _peer) = crate::ws::test_socket().await;
         let (pool, calls) = worker_pool(vec![None, Some((ready, "worker.example".into()))]);
         let pool = Arc::new(pool);
         pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
             .await;
-        wait_until(async || {
-            pool.idle
-                .lock()
-                .await
-                .get(&2)
-                .is_some_and(|bucket| !bucket.is_empty())
-        })
-        .await;
+        wait_until(async || !pool.refill_failures.lock().await.is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(pool.expiring.lock().await.is_empty());
+
+        pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
+            .await;
+        wait_until(async || pool.refilling.lock().await.is_empty()).await;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(pool.refill_failures.lock().await.is_empty());
+        assert!(pool.get(2, &["worker.example".into()]).await.is_some());
         pool.reset().await;
-        assert!(pool.rotating.lock().await.is_empty());
-        assert!(pool.refilling.lock().await.is_empty());
+        assert!(pool.expiring.lock().await.is_empty());
     }
 
     #[tokio::test]
-    async fn worker_rotation_replaces_expired_idle_socket_without_clients() {
-        let (stale, mut old_peer) = crate::ws::test_socket().await;
-        let (ready, _new_peer) = crate::ws::test_socket().await;
-        let (mut pool, calls) = worker_pool(vec![Some((ready, "worker.example".into()))]);
-        pool.timing.max_age = 0.05;
-        pool.idle.get_mut().insert(
-            2,
-            VecDeque::from([CfWorkerEntry {
-                ws: stale,
-                created: now_monotonic(),
-                worker_domain: "worker.example".into(),
-            }]),
-        );
+    async fn worker_expiry_closes_spare_without_redial_or_polling() {
+        let (spare, mut peer) = crate::ws::test_socket().await;
+        let (mut pool, calls) = worker_pool(vec![Some((spare, "worker.example".into()))]);
+        pool.timing.max_age = 0.04;
         let pool = Arc::new(pool);
         pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
             .await;
         wait_until(async || {
-            calls.load(Ordering::Relaxed) == 1
-                && pool
-                    .idle
-                    .lock()
-                    .await
-                    .get(&2)
-                    .is_some_and(|bucket| !bucket.is_empty())
+            pool.expiring
+                .lock()
+                .await
+                .get(&2)
+                .is_some_and(|task| task.is_finished())
         })
         .await;
-        let mut bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), old_peer.read_to_end(&mut bytes))
-            .await
-            .unwrap()
-            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(pool.idle.lock().await[&2].is_empty());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         pool.reset().await;
     }
 
     #[tokio::test]
-    async fn worker_misses_respect_backoff_and_reset_cancels_retry() {
+    async fn ws_expiry_drops_spare_and_ends_without_redial() {
+        let pool = Arc::new(WsPool::new(CancellationToken::new()));
+        let slot = DcSlot {
+            dc: 2,
+            is_test: false,
+            is_media: 0,
+        };
+        let state = pool.get_slot(slot).await;
+        let (ws, mut peer) = crate::ws::test_socket().await;
+        state.queue.lock().await.push_back(PoolEntry {
+            ws,
+            created: now_monotonic(),
+        });
+        pool.expiring.lock().await.insert(slot);
+        tokio::time::timeout(Duration::from_secs(2), pool.expire(slot, state, 0.04))
+            .await
+            .unwrap();
+        assert_eq!(pool.idle_count().await, 0);
+        assert!(pool.expiring.lock().await.is_empty());
+        assert!(pool.tasks.lock().await.is_empty());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cold_direct_wait_accepts_a_ready_socket_and_failed_refill_wakes_waiters() {
+        let pool = Arc::new(WsPool::new(CancellationToken::new()));
+        let slot = DcSlot {
+            dc: 2,
+            is_test: false,
+            is_media: 0,
+        };
+        let state = pool.get_slot(slot).await;
+        let (ws, _peer) = crate::ws::test_socket().await;
+        state.refilling.store(1, Ordering::Release);
+        let ready = state.ready.notified();
+        let (hit, _) = tokio::join!(state.take_after_refill(ready), async {
+            tokio::task::yield_now().await;
+            state.queue.lock().await.push_back(PoolEntry {
+                ws,
+                created: now_monotonic(),
+            });
+            state.ready.notify_waiters();
+        });
+        assert!(hit.is_some());
+        let guard = RefillGuard {
+            state: state.clone(),
+        };
+        let ready = state.ready.notified();
+        drop(guard);
+        assert!(state.take_after_refill(ready).await.is_none());
+        assert_eq!(state.refilling.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn idle_release_closes_spares_preserving_cooldown_and_listener_generation() {
+        let root = CancellationToken::new();
+        let pools = ProxyPools::new(root.clone());
+        let slot = DcSlot {
+            dc: 2,
+            is_test: false,
+            is_media: 0,
+        };
+        let state = pools.ws.get_slot(slot).await;
+        let (ws, mut peer) = crate::ws::test_socket().await;
+        state.queue.lock().await.push_back(PoolEntry {
+            ws,
+            created: now_monotonic(),
+        });
+        pools.ws.schedule_expiry(slot, state).await;
+        pools
+            .ws
+            .refill_failures
+            .lock()
+            .await
+            .insert(slot, (1, now_monotonic() + 60.0));
+        pools.release_idle().await;
+        assert!(!root.is_cancelled());
+        assert!(pools.ws.slots.lock().await.is_empty());
+        assert!(pools.ws.tasks.lock().await.is_empty());
+        assert!(pools.ws.refill_failures.lock().await.contains_key(&slot));
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_refills_respect_backoff_and_reset_cancels_retry() {
         let (mut pool, calls) = worker_pool(vec![]);
         pool.timing.backoff_initial = 0.1;
         let pool = Arc::new(pool);
         for _ in 0..10 {
-            assert!(pool
-                .get(2, "192.0.2.2".into(), vec!["worker.example".into()])
-                .await
-                .is_none());
+            pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
+                .await;
         }
         wait_until(async || !pool.refill_failures.lock().await.is_empty()).await;
         for _ in 0..10 {
-            assert!(pool
-                .get(2, "192.0.2.2".into(), vec!["worker.example".into()])
-                .await
-                .is_none());
+            pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
+                .await;
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         pool.reset().await;
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert!(pool.rotating.lock().await.is_empty());
+        assert!(pool.expiring.lock().await.is_empty());
         assert!(pool.refilling.lock().await.is_empty());
         assert!(pool.refill_failures.lock().await.is_empty());
     }
 
     #[tokio::test]
-    async fn worker_miss_replaces_eof_and_closed_sockets_and_empty_domains_disable_pool() {
+    async fn worker_miss_prunes_closed_sockets_without_duplicate_foreground_dial() {
         for closed in [false, true] {
             let (stale, peer) = crate::ws::test_socket().await;
             if closed {
@@ -2575,13 +2429,13 @@ mod fallback_regression_tests {
                 }]),
             );
             let pool = Arc::new(pool);
-            assert!(pool.get(2, "192.0.2.2".into(), vec![]).await.is_none());
+            assert!(pool.get(2, &[]).await.is_none());
             assert_eq!(calls.load(Ordering::Relaxed), 0);
             tokio::time::sleep(Duration::from_millis(5)).await;
-            assert!(pool
-                .get(2, "192.0.2.2".into(), vec!["worker.example".into()])
-                .await
-                .is_none());
+            assert!(pool.get(2, &["worker.example".into()]).await.is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            pool.refill_now(2, "192.0.2.2".into(), vec!["worker.example".into()])
+                .await;
             wait_until(async || {
                 pool.idle
                     .lock()

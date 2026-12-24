@@ -5,7 +5,10 @@ internal fun needsWakeRefresh(
     after: Long?,
     sentBefore: Long? = null,
     sentAfter: Long? = null,
+    activeBefore: Int? = null,
+    activeAfter: Int? = null,
 ): Boolean {
+    if (activeBefore == 0 || activeAfter == 0) return false
     // Upload acknowledgements can be sparse. The same limit protects the periodic watchdog.
     if (sentBefore != null && sentAfter != null && sentAfter - sentBefore > BULK_UPLOAD_BYTES) return false
     return before == null || after == null || after <= before
@@ -15,6 +18,7 @@ internal fun needsWakeRefresh(
 internal class SleepInterval {
     private var offAt: Long? = null
     private var idle = false
+    val isScreenOff: Boolean get() = offAt != null
 
     fun screenOff(now: Long) {
         if (offAt == null) offAt = now
@@ -28,7 +32,7 @@ internal class SleepInterval {
     fun wake(now: Long): Boolean {
         val start = offAt ?: return false
         offAt = null
-        // SCREEN_OFF can arrive well after the lock button. Match the traffic wake lease.
+        // SCREEN_OFF can arrive well after the lock button.
         val recover = idle || now - start >= 30_000L
         idle = false
         return recover

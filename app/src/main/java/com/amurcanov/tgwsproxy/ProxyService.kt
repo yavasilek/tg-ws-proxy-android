@@ -18,6 +18,7 @@ import com.amurcanov.tgwsproxy.AppLog as Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -32,7 +33,9 @@ enum class ConnectionState { STOPPED, STARTING, NO_NETWORK, RECONNECTING, READY,
 class ProxyService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeLockUntil = 0L
     private var statsJob: Job? = null
+    private var statsSignals: Channel<Boolean>? = null
     private var restartJob: Job? = null
     private var lastNotificationContent: String = ""
     private var lastNotificationAtMs: Long = 0L
@@ -62,13 +65,21 @@ class ProxyService : Service() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     wakeJob?.cancel()
-                    sleep.screenOff(now)
+                    if (!sleep.isScreenOff) {
+                        sleep.screenOff(now)
+                        statsSignals?.trySend(false)
+                    }
                 }
                 PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                     if (Build.VERSION.SDK_INT >= 23 && power.isDeviceIdleMode) sleep.enterIdle(now)
                 }
                 Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    if (sleep.wake(now)) checkIdleConnections("screen wake")
+                    if (!sleep.isScreenOff) return
+                    val checkWake = sleep.wake(now)
+                    releaseWakeLock()
+                    if (checkWake) monitor?.resample()
+                    // Resume immediately even if the previous sample scheduled a long idle delay.
+                    statsSignals?.trySend(checkWake)
                 }
             }
         }
@@ -107,11 +118,6 @@ class ProxyService : Service() {
         private const val START_RESULT_PORT_IN_USE = -4
         private const val NETWORK_REFRESH_BUSY = -2
 
-        // Bounded leases, renewed only while a client is active. Idle never holds the CPU.
-        private const val WAKELOCK_TIMEOUT_MS = 30_000L
-
-        // Stats/notification update interval
-        private const val STATS_UPDATE_MS = 3_000L
         private const val NOTIFICATION_MIN_UPDATE_MS = 3_000L
 
         private val _isRunning = MutableStateFlow(false)
@@ -253,7 +259,7 @@ class ProxyService : Service() {
     // All native start/stop calls are serialized. Late completions cannot undo a user stop.
     private suspend fun startEngine(token: Int) {
         _lastUpstreamRoute.value = null
-        acquireWakeLock()
+        if (sleep.isScreenOff) acquireWakeLock(TrafficWakeLease.DURATION_MS)
         val result = try {
             withContext(Dispatchers.IO) {
                 val options = EngineOptions.fromJson(lastEngineOptions)
@@ -302,90 +308,112 @@ class ProxyService : Service() {
 
     private fun startStatsPolling(token: Int) {
         statsJob?.cancel()
+        if (!network.available || recoveryPending) return
+        val signals = Channel<Boolean>(Channel.CONFLATED)
+        statsSignals = signals
         statsJob = serviceScope.launch {
             val lease = TrafficWakeLease()
             val watch = TrafficWatch()
             var due = SystemClock.uptimeMillis()
-            while (isActive && requested && token == generation) {
-                var holdCpu = false
+            var checkWake = false
+            var displayedTotal = -1.0
+            var displayedClients = -1
+            var displayedPort80 = false
+            var displayedAt = -1L
+            while (isActive && requested && engineReady && token == generation && network.available && !recoveryPending) {
+                var active = 0
                 try {
-                    if (engineReady) {
-                        val observedNetwork = networkRevision
-                        val observeRoute = network.available && !recoveryPending
-                        val raw = withContext(Dispatchers.IO) { NativeProxy.getStats() }
-                        if (raw != null && token == generation && requested) {
-                            val active = extractStat(raw, "active=").toIntOrNull() ?: 0
-                            if (observeRoute && observedNetwork == networkRevision && !recoveryPending) {
-                                _lastUpstreamRoute.value = UpstreamRouteObservation.fromStats(
-                                    extractStat(raw, "upstream_route="),
-                                    extractStat(raw, "upstream_at_ms="),
-                                )
-                            }
-                            val now = SystemClock.uptimeMillis()
-                            val late = now - due
-                            val connected = observeRoute && observedNetwork == networkRevision &&
-                                !recoveryPending && active > 0
-                            val sent = extractStat(raw, "up_bytes=").toLongOrNull()
-                            val received = extractStat(raw, "down_bytes=").toLongOrNull()
-                            val stalled = watch.stalled(now, connected && sent != null && received != null,
-                                sent ?: 0, received ?: 0)
-                            if (late >= 15_000) {
-                                BackgroundAccess.lastDelayMs = late
-                                Log.w(TAG, "Service poll delayed by ${late}ms, active=$active")
-                            }
-                            if (connected && (late >= 15_000 || stalled) && now >= nextWatchRecovery &&
-                                wakeJob?.isActive != true && power.isInteractive) {
-                                nextWatchRecovery = now + 90_000
-                                checkIdleConnections(if (stalled) "unanswered traffic" else "delayed service poll")
-                            }
-                            holdCpu = lease.update(SystemClock.elapsedRealtime(), network.available && !recoveryPending, active,
-                                sent ?: 0L, received ?: 0L)
-                            if (holdCpu) acquireWakeLock() else releaseWakeLock()
-                            val total = (sent ?: 0L).toDouble() + (received ?: 0L)
-                            val routeUsedPort80 = _lastUpstreamRoute.value?.route?.cloudflarePort80 == true
-                            val prefix = getString(connectionStatusResource(_connectionState.value, routeUsedPort80))
-                            updateNotification(prefix + " - " + getString(R.string.notification_traffic, formatBytes(total), active))
+                    val observedNetwork = networkRevision
+                    val raw = withContext(Dispatchers.IO) {
+                        LogManager.captureNative()
+                        NativeProxy.getStats()
+                    }
+                    if (observedNetwork != networkRevision || !requested || token != generation) return@launch
+                    if (raw != null) {
+                        active = extractStat(raw, "active=").toIntOrNull() ?: 0
+                        _lastUpstreamRoute.value = UpstreamRouteObservation.fromStats(
+                            extractStat(raw, "upstream_route="),
+                            extractStat(raw, "upstream_at_ms="),
+                        )
+                        val now = SystemClock.uptimeMillis()
+                        val late = now - due
+                        val sent = extractStat(raw, "up_bytes=").toLongOrNull()
+                        val received = extractStat(raw, "down_bytes=").toLongOrNull()
+                        val stalled = watch.stalled(now, active > 0 && sent != null && received != null,
+                            sent ?: 0L, received ?: 0L)
+                        if (late >= 15_000 && active > 0) {
+                            BackgroundAccess.lastDelayMs = late
+                            Log.w(TAG, "Service poll delayed by ${late}ms, active=$active")
                         }
+                        if (!sleep.isScreenOff && active > 0 && wakeJob?.isActive != true) {
+                            val before = WakeTraffic(received, sent, active)
+                            if (checkWake) checkIdleConnections("screen wake", before)
+                            else if ((late >= 15_000 || stalled) && now >= nextWatchRecovery) {
+                                nextWatchRecovery = now + 90_000
+                                checkIdleConnections(if (stalled) "unanswered traffic" else "delayed service poll", before)
+                            }
+                        }
+                        if (observedNetwork != networkRevision) return@launch
+                        val elapsed = SystemClock.elapsedRealtime()
+                        val moving = lease.update(elapsed, true, active, sent ?: 0L, received ?: 0L)
+                        if (sleep.isScreenOff && moving) acquireWakeLock(lease.remainingMs(elapsed))
+                        else releaseWakeLock()
+                        if (!sleep.isScreenOff && elapsed - lastNotificationAtMs >= NOTIFICATION_MIN_UPDATE_MS) {
+                            val total = (sent ?: 0L).toDouble() + (received ?: 0L)
+                            val port80 = _lastUpstreamRoute.value?.route?.cloudflarePort80 == true
+                            if (total != displayedTotal || active != displayedClients || port80 != displayedPort80 ||
+                                displayedAt != lastNotificationAtMs) {
+                                val prefix = getString(connectionStatusResource(_connectionState.value, port80))
+                                updateNotification(prefix + " - " + getString(R.string.notification_traffic, formatBytes(total), active))
+                                displayedTotal = total
+                                displayedClients = active
+                                displayedPort80 = port80
+                                displayedAt = lastNotificationAtMs
+                            }
+                        }
+                    } else if (checkWake && !sleep.isScreenOff) {
+                        checkIdleConnections("screen wake", null)
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     releaseWakeLock()
                     Log.w(TAG, "Stats update failed", e)
                 }
-                val interval = if (!network.available) 30_000L else if (!holdCpu) 15_000L else STATS_UPDATE_MS
+                val interval = lease.pollIntervalMs(SystemClock.elapsedRealtime(), sleep.isScreenOff, active)
                 due = SystemClock.uptimeMillis() + interval
-                delay(interval)
+                checkWake = withTimeoutOrNull(interval) { signals.receive() } == true
             }
         }
     }
 
-    private fun checkIdleConnections(reason: String) {
+    private fun checkIdleConnections(reason: String, before: WakeTraffic?) {
         if (!requested || stopInProgress || !engineReady) return
-        monitor?.resample()
+        if (reason != "screen wake") monitor?.resample()
         if (!network.available || recoveryPending) return
         val token = generation
         val revision = networkRevision
         fun current() = requested && !stopInProgress && engineReady && !recoveryPending &&
             token == generation && network.available && revision == networkRevision
         wakeJob = serviceScope.launch {
-            val before = wakeTraffic()
             delay(1_500)
             if (!current()) return@launch
             val after = wakeTraffic()
             // A full refresh closes every Telegram socket. Preserve live transfers.
-            if (!current() || !needsWakeRefresh(before?.received, after?.received, before?.sent, after?.sent)) return@launch
+            if (!current() || !needsWakeRefresh(before?.received, after?.received, before?.sent, after?.sent,
+                    before?.active, after?.active)) return@launch
             if (reason != "screen wake" && (before?.received == null || after?.received == null)) return@launch
             Log.i(TAG, "Refreshing idle connections after $reason")
             updateNetwork(network, wake = true)
         }
     }
 
-    private data class WakeTraffic(val received: Long?, val sent: Long?)
+    private data class WakeTraffic(val received: Long?, val sent: Long?, val active: Int?)
 
     private suspend fun wakeTraffic(): WakeTraffic? = withContext(Dispatchers.IO) {
         try {
             NativeProxy.getStats()?.let {
-                WakeTraffic(extractStat(it, "down_bytes=").toLongOrNull(), extractStat(it, "up_bytes=").toLongOrNull())
+                WakeTraffic(extractStat(it, "down_bytes=").toLongOrNull(), extractStat(it, "up_bytes=").toLongOrNull(),
+                    extractStat(it, "active=").toIntOrNull())
             }
         } catch (_: RuntimeException) {
             null
@@ -401,6 +429,13 @@ class ProxyService : Service() {
         hasNetworkSnapshot = true
         network = value
         if (!requested || stopInProgress) return
+        if (!value.available || recover) {
+            if (!value.available && statsJob?.isActive == true) {
+                serviceScope.launch(Dispatchers.IO) { LogManager.captureNative() }
+            }
+            statsJob?.cancel()
+            statsSignals = null
+        }
         if (!value.available) {
             networkJob?.cancel()
             networkJob = null
@@ -509,6 +544,7 @@ class ProxyService : Service() {
         _lastUpstreamRoute.value = null
         updateNotification(getString(R.string.status_reconnecting), force = true)
         statsJob?.cancel()
+        statsSignals = null
         releaseWakeLock()
         restartJob = serviceScope.launch {
             lifecycleMutex.withLock {
@@ -562,6 +598,7 @@ class ProxyService : Service() {
         wakeJob?.cancel()
         networkJob?.cancel()
         statsJob?.cancel()
+        statsSignals = null
         releaseWakeLock()
         _isVerifiedRunning.value = false
         _connectionState.value = finalState
@@ -602,14 +639,17 @@ class ProxyService : Service() {
         }
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock(timeoutMs: Long) {
         try {
-            val powerManager = getSystemService(POWER_SERVICE) as PowerManager
-            if (wakeLock == null) wakeLock = powerManager.newWakeLock(
+            val now = SystemClock.elapsedRealtime()
+            if (wakeLock?.isHeld == true && (wakeLockUntil >= now + timeoutMs ||
+                    wakeLockUntil - now > TrafficWakeLease.DURATION_MS / 2)) return
+            if (wakeLock == null) wakeLock = power.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
                 "TgWsProxy::ServiceWakeLock"
             ).apply { setReferenceCounted(false) }
-            wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
+            wakeLock?.acquire(timeoutMs)
+            wakeLockUntil = now + timeoutMs
         } catch (e: Exception) {
             Log.w(TAG, "Failed to acquire WakeLock", e)
         }
@@ -626,11 +666,13 @@ class ProxyService : Service() {
             Log.w(TAG, "Failed to release WakeLock", e)
         }
         wakeLock = null
+        wakeLockUntil = 0L
     }
 
     private fun updateRunningState(isRunning: Boolean) {
         _isRunning.value = isRunning
         if (!isRunning) {
+            LogManager.flushAsync()
             _isVerifiedRunning.value = false
             _lastUpstreamRoute.value = null
         }

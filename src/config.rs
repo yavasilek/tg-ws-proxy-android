@@ -39,7 +39,6 @@ pub const POOLED_FRAME_CAP: usize = WS_BRIDGE_CHUNK_SIZE + 32;
 
 // proxy/pool.py::_WsPool
 pub const WS_POOL_REUSE_MAX_AGE: f64 = 120.0;
-pub const WS_POOL_CHECK_INTERVAL: f64 = 5.0;
 pub const WS_POOL_REFILL_BACKOFF_INITIAL: f64 = 1.0;
 pub const WS_POOL_REFILL_BACKOFF_MAX: f64 = 3600.0;
 pub const WS_POOL_CONNECT_TIMEOUT: f64 = 8.0;
@@ -411,35 +410,6 @@ impl Stats {
             route_key,
             route_at_ms,
         )
-    }
-
-    pub fn summary_ru(&self) -> String {
-        let mut parts = vec![format!(
-            "акт:{}",
-            self.connections_active.load(Ordering::Relaxed)
-        )];
-        let ws = self.connections_ws.load(Ordering::Relaxed);
-        if ws > 0 {
-            parts.push(format!("ws:{}", ws));
-        }
-        let cf = self.connections_cfproxy.load(Ordering::Relaxed);
-        if cf > 0 {
-            parts.push(format!("cf:{}", cf));
-        }
-        let tcp = self.connections_tcp_fallback.load(Ordering::Relaxed);
-        if tcp > 0 {
-            parts.push(format!("tcp:{}", tcp));
-        }
-        let err = self.ws_errors.load(Ordering::Relaxed);
-        if err > 0 {
-            parts.push(format!("ош:{}", err));
-        }
-        parts.push(format!(
-            "↑{} ↓{}",
-            human_bytes(self.bytes_up.load(Ordering::Relaxed)),
-            human_bytes(self.bytes_down.load(Ordering::Relaxed))
-        ));
-        parts.join(" | ")
     }
 
     pub fn reset(&self) {

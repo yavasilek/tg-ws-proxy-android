@@ -39,10 +39,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.amurcanov.tgwsproxy.LogEntry
 import com.amurcanov.tgwsproxy.LogManager
+import com.amurcanov.tgwsproxy.ProxyService
 import com.amurcanov.tgwsproxy.SettingsStore
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -51,6 +57,19 @@ fun LogsTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentLogs by LogManager.logs.collectAsStateWithLifecycle()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val running by ProxyService.isRunning.collectAsStateWithLifecycle()
+    // Background collection shares the service's adaptive stats poll.
+    LaunchedEffect(lifecycle, running) {
+        if (running) lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            withContext(Dispatchers.IO) {
+                while (isActive && ProxyService.isRunning.value) {
+                    LogManager.captureNative()
+                    delay(2_000L)
+                }
+            }
+        }
+    }
     var showSupportReport by remember { mutableStateOf(false) }
     if (showSupportReport) SupportReportDialog(settingsStore) { showSupportReport = false }
 
@@ -99,7 +118,7 @@ fun LogsTab(settingsStore: SettingsStore) {
                 IconButton(onClick = { showSupportReport = true }) {
                     Icon(Icons.Default.Share, contentDescription = stringResource(R.string.support_share), tint = MaterialTheme.colorScheme.primary)
                 }
-                IconButton(onClick = { LogManager.clearLogs() }) {
+                IconButton(onClick = { scope.launch(Dispatchers.IO) { LogManager.clearLogs() } }) {
                     Icon(Icons.Default.Delete, contentDescription = stringResource(R.string.clear), tint = MaterialTheme.colorScheme.primary)
                 }
                 IconButton(enabled = filteredLogs.isNotEmpty(), onClick = {

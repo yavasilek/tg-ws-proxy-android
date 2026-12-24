@@ -200,15 +200,29 @@ class ServiceRecoveryTest {
         })
     }
 
-    @Test fun idleOpenClientLosesWakeLeaseAndTrafficRenewsIt() {
+    @Test fun idleOpenClientNeverKeepsCpuAwakeAndTransferHasBoundedLease() {
         val lease = TrafficWakeLease()
-        assertTrue(lease.update(100, true, 1, 0, 0))
-        assertTrue(lease.update(29_000, true, 1, 0, 0))
+        assertFalse(lease.update(100, true, 1, 0, 0))
+        assertFalse(lease.update(29_000, true, 1, 0, 0))
         assertFalse(lease.update(30_100, true, 1, 0, 0))
-        assertTrue(lease.update(40_000, true, 1, 1, 0))
-        assertFalse(lease.update(40_100, false, 1, 1, 0))
-        assertTrue(lease.update(41_000, true, 1, 1, 0))
-        assertFalse(lease.update(41_100, true, 0, 1, 0))
+        assertTrue(lease.update(40_000, true, 1, 2_048, 0))
+        assertTrue(lease.update(51_999, true, 1, 2_048, 0))
+        assertFalse(lease.update(52_000, true, 1, 2_048, 0))
+        assertTrue(lease.update(53_000, true, 1, 2_048, 2_048))
+        assertFalse(lease.update(53_100, false, 1, 2_048, 2_048))
+        assertFalse(lease.update(54_000, true, 1, 2_048, 2_048))
+        assertTrue(lease.update(55_000, true, 1, 4_096, 2_048))
+        assertFalse(lease.update(55_100, true, 0, 4_096, 2_048))
+    }
+
+    @Test fun wakeRequiresAnExistingClientAndPreservesRespondingTraffic() {
+        assertFalse(needsWakeRefresh(100L, 100L, 0L, 0L, 0, 0))
+        assertFalse(needsWakeRefresh(100L, 100L, 0L, 0L, 0, 1))
+        assertFalse(needsWakeRefresh(100L, 100L, 0L, 0L, 1, 0))
+        assertFalse(needsWakeRefresh(100L, 101L, 0L, 0L, 1, 1))
+        assertFalse(needsWakeRefresh(100L, 100L, 0L, 20_000L, 1, 1))
+        assertTrue(needsWakeRefresh(100L, 100L, 0L, 0L, 1, 1))
+        assertTrue(needsWakeRefresh(null, null))
     }
 
     @Test fun airplaneModeRecoversAndAnExplicitStopStaysStopped() {

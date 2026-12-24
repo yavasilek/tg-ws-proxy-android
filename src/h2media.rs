@@ -430,6 +430,11 @@ impl H2Pool {
             }
         }
     }
+    pub(crate) async fn release_idle(&self) {
+        // Dropping the last reference to a lane cancels its driver.
+        self.lanes.lock().await.clear();
+    }
+
     pub async fn close(&self) {
         self.cancel.cancel();
         self.lanes.lock().await.clear();
@@ -540,6 +545,34 @@ struct History {
     reply_id: Vec<u8>,
     retired: bool,
 }
+// When there is no in-flight request only the next continuation or the
+// oldest history expiry can do work. Do not wake four times per second.
+fn idle_history_delay(
+    history: &VecDeque<History>,
+    last_progress: f64,
+    now: f64,
+) -> Option<Duration> {
+    let mut due = history.front()?.created + 30.0;
+    let last = history.back()?.sequence;
+    for entry in history {
+        if entry.attempts >= 3 || (!entry.retired && entry.sequence != last) {
+            continue;
+        }
+        let retry = if entry.last_attempt > 0.0 {
+            entry.last_attempt + 2.0
+        } else {
+            now
+        };
+        let progress = if entry.retired {
+            now
+        } else {
+            last_progress + 1.0
+        };
+        due = due.min(retry.max(progress));
+    }
+    Some(Duration::from_secs_f64((due - now).max(0.001)))
+}
+
 struct Pending {
     length: usize,
     sequence: Option<u64>,
@@ -680,7 +713,13 @@ pub async fn bridge<R, W>(
                     None=>{},
                 }
             },
-            _=tick.tick(),if !history.is_empty() || !pending.is_empty()=>{
+            _=async {
+                if !pending.is_empty() {
+                    tick.tick().await;
+                } else if let Some(delay) = idle_history_delay(&history, last_progress, now_monotonic()) {
+                    tokio::time::sleep(delay).await;
+                }
+            },if !history.is_empty() || !pending.is_empty()=>{
                 let now=now_monotonic();
                 history.retain(|entry| now-entry.created<=30.0);
                 // Free a stalled header request when new native traffic needs a slot.
@@ -802,6 +841,36 @@ mod tests {
         assert_eq!(lane.replies.available_permits(), LANE_BYTES);
         assert_eq!(lane.slots.available_permits(), 64);
         cancel.cancel();
+    }
+
+    #[test]
+    fn idle_h2_waits_for_continuation_or_expiry_and_stops_after_history_drains() {
+        let mut history = VecDeque::new();
+        assert_eq!(idle_history_delay(&history, 0.0, 10.0), None);
+        history.push_back(History {
+            body: Bytes::new(),
+            created: 10.0,
+            sequence: 1,
+            attempts: 0,
+            last_attempt: 0.0,
+            reply_id: Vec::new(),
+            retired: false,
+        });
+        assert_eq!(
+            idle_history_delay(&history, 10.0, 10.0),
+            Some(Duration::from_secs(1))
+        );
+        history[0].attempts = 1;
+        history[0].last_attempt = 11.0;
+        assert_eq!(
+            idle_history_delay(&history, 11.0, 11.0),
+            Some(Duration::from_secs(2))
+        );
+        history[0].attempts = 3;
+        assert_eq!(
+            idle_history_delay(&history, 15.0, 15.0),
+            Some(Duration::from_secs(25))
+        );
     }
 
     #[tokio::test]

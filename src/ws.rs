@@ -218,6 +218,13 @@ impl Drop for ClosingTransport<'_> {
 }
 
 impl RawWebSocket {
+    /// Idle pool and diagnostic sockets must never wake the mobile radio.
+    /// Retain dead-path detection on the live Telegram bridge only.
+    pub(crate) fn enable_active_keepalive(&self) {
+        let probes = socket2::TcpKeepalive::new().with_time(Duration::from_secs(120));
+        let _ = self.transport.set_tcp_keepalive(&probes);
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -596,10 +603,7 @@ fn set_sock_opts(stream: &TcpStream) {
     if TCP_NODELAY {
         let _ = stream.set_nodelay(true);
     }
-    // Аналог Go/Python: keepalive 30s — детект мёртвых соединений на мобиле.
     let sock = socket2::SockRef::from(stream);
-    let ka = socket2::TcpKeepalive::new().with_time(Duration::from_secs(30));
-    let _ = sock.set_tcp_keepalive(&ka);
     // proxy/raw_websocket.py::set_sock_opts — buffer_size из конфига.
     let buf = BUFFER_SIZE.load(std::sync::atomic::Ordering::Relaxed);
     if buf > 0 {
@@ -1002,6 +1006,14 @@ pub(crate) const LOCALHOST_CERT: &str = concat!(
 #[cfg(test)]
 mod tls_regression_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn keepalive_is_enabled_only_for_the_live_bridge() {
+        let (socket, _peer) = test_socket().await;
+        assert!(!socket.transport.keepalive().unwrap());
+        socket.enable_active_keepalive();
+        assert!(socket.transport.keepalive().unwrap());
+    }
 
     #[tokio::test]
     async fn websocket_upgrade_times_out_when_the_peer_never_finishes_headers() {

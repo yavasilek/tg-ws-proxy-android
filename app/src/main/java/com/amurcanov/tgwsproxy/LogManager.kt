@@ -81,6 +81,17 @@ internal class LogHistory {
 
     @Synchronized fun snapshot(previous: Long): Pair<Long, List<LogEntry>>? =
         if (previous == revision) null else revision to logs.value
+
+    /** Restore on startup, then batch changes without polling or starving a busy journal. */
+    suspend fun watchChanges(batchMs: Long, savedRevision: () -> Long, write: () -> Unit) {
+        logs.collect {
+            val previous = savedRevision()
+            if (snapshot(previous) == null) return@collect
+            if (previous >= 0L) delay(batchMs)
+            // A clear or an explicit save may have written the latest revision while waiting.
+            if (snapshot(savedRevision()) != null) write()
+        }
+    }
 }
 
 object LogManager {
@@ -89,7 +100,7 @@ object LogManager {
     private val keys = AtomicLong()
     @Volatile private var journal: Lazy<AtomicFile>? = null
     private var restored = false
-    private var persisted = -1L
+    @Volatile private var persisted = -1L
     private val nativeLock = Any()
     private val diskLock = Any()
     private var nativeErrorReported = false
@@ -102,17 +113,24 @@ object LogManager {
         journal = lazy { AtomicFile(File(app.filesDir, "diagnostics/journal.json")) }
         record(Log.INFO, "App process started - v${BuildConfig.VERSION_NAME}", essential = true)
         scope.launch {
-            while (isActive) {
-                if (ProxyService.isRunning.value) captureNative()
-                try { persist(); diskErrorReported = false } catch (_: Exception) {
-                    if (!diskErrorReported) {
-                        diskErrorReported = true
-                        record(Log.WARN, "Journal could not be saved")
-                    }
-                }
-                delay(if (ProxyService.isRunning.value) 2_000L else 5_000L)
+            history.watchChanges(10_000L, { persisted }, ::saveJournal)
+        }
+    }
+
+    private fun saveJournal(): Unit = synchronized(diskLock) {
+        try {
+            persist()
+            diskErrorReported = false
+        } catch (_: Exception) {
+            if (!diskErrorReported) {
+                diskErrorReported = true
+                record(Log.WARN, "Journal could not be saved")
             }
         }
+    }
+
+    fun flushAsync() {
+        scope.launch { saveJournal() }
     }
 
     // Called under diskLock, never holding the history lock for disk I/O or redaction.
@@ -187,11 +205,17 @@ object LogManager {
         }
     }
 
+    /** Run on a worker. Discard any queued lines from before the clear as well. */
     fun clearLogs() {
-        history.clear()
-        scope.launch {
-            try { persist() } catch (_: Exception) { record(Log.WARN, "Journal could not be saved") }
+        synchronized(nativeLock) {
+            if (ProxyService.isRunning.value) {
+                try { NativeProxy.drainLogs() }
+                catch (_: Exception) { /* Keep clearing the local history. */ }
+                catch (_: LinkageError) { /* Native library unavailable. */ }
+            }
+            history.clear()
         }
+        saveJournal()
     }
 
     fun persist() = synchronized(diskLock) disk@{

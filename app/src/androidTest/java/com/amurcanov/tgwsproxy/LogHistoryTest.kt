@@ -1,12 +1,51 @@
 package com.amurcanov.tgwsproxy
 
 import android.util.Log
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
 
 class LogHistoryTest {
     private fun event(n: Int, message: String = "event $n") =
         LogEntry("$n", message, 1, false, Log.INFO, timestamp = n.toLong())
+
+    @Test fun journalWaitsForChangesAndCoalescesBursts() = runBlocking {
+        val history = LogHistory()
+        val writes = Channel<Int>(Channel.UNLIMITED)
+        var saved = -1L
+        var reads = 0
+        val writer = launch(start = CoroutineStart.UNDISPATCHED) {
+            history.watchChanges(20L, { reads++; saved }) {
+                val (revision, entries) = requireNotNull(history.snapshot(saved))
+                saved = revision
+                writes.trySend(entries.size)
+            }
+        }
+        try {
+            assertEquals(0, withTimeout(2_000) { writes.receive() })
+            val initialReads = reads
+            delay(60)
+            assertEquals(initialReads, reads)
+            history.append(listOf(event(1)))
+            yield()
+            history.append((2..100).map { event(it) })
+            assertEquals(100, withTimeout(2_000) { writes.receive() })
+            history.clear()
+            // The explicit clear has already persisted the empty history.
+            saved = requireNotNull(history.snapshot(saved)).first
+            delay(60)
+            assertTrue(writes.tryReceive().isFailure)
+        } finally {
+            writer.cancelAndJoin()
+        }
+    }
 
     @Test fun lateRestorePrependsHistoryWithoutReplacingVisibleEvents() {
         val history = LogHistory()
