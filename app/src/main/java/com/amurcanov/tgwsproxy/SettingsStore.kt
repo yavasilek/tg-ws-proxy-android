@@ -22,10 +22,17 @@ private val autoStartOnBootKey = booleanPreferencesKey("auto_start_on_boot")
 // Keep the legacy file private even before the first launch after an upgrade.
 // The secret never moves. Only non-secret preferences enter the backed-up file.
 private val secretKeyPreference = stringPreferencesKey("secret_key")
+private val lastBootKey = intPreferencesKey("last_handled_boot")
+
+internal fun shouldHandleBoot(previous: Int?, current: Int, installedBeforeBoot: Boolean): Boolean =
+    if (previous == null || current < 0) installedBeforeBoot else current != previous
 private val Context.privateStore: DataStore<Preferences> by preferencesDataStore(name = "proxy_settings")
 
 internal fun backupPreferences(source: Preferences): Preferences =
-    source.toMutablePreferences().apply { remove(secretKeyPreference) }.toPreferences()
+    source.toMutablePreferences().apply {
+        remove(secretKeyPreference)
+        remove(lastBootKey)
+    }.toPreferences()
 
 private class SplitSettings(private val context: Context) : DataMigration<Preferences> {
     override suspend fun shouldMigrate(currentData: Preferences): Boolean =
@@ -38,7 +45,9 @@ private class SplitSettings(private val context: Context) : DataMigration<Prefer
     override suspend fun cleanUp() {
         context.privateStore.edit {
             val secret = it[secretKeyPreference]
+            val boot = it[lastBootKey]
             it.clear()
+            if (boot != null) it[lastBootKey] = boot
             if (secret != null) it[secretKeyPreference] = secret
         }
     }
@@ -157,6 +166,15 @@ class SettingsStore(context: Context) {
             }
         }
         return requireNotNull(saved[secretKeyPreference])
+    }
+
+    internal suspend fun claimBoot(count: Int, installedBeforeBoot: Boolean): Boolean {
+        var accepted = false
+        context.privateStore.edit { prefs ->
+            accepted = shouldHandleBoot(prefs[lastBootKey], count, installedBeforeBoot)
+            if (count >= 0) prefs[lastBootKey] = count
+        }
+        return accepted
     }
 
     internal suspend fun rotateSecret() { writeSecret(rotate = true) }

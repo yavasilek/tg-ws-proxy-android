@@ -3,6 +3,9 @@ package com.amurcanov.tgwsproxy
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.SystemClock
+import android.provider.Settings
 import com.amurcanov.tgwsproxy.AppLog as Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +28,21 @@ class BootReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val settingsStore = SettingsStore(appContext)
-                if (!settingsStore.autoStartOnBoot.first()) {
+                // Read the public store first, so any legacy split migration has finished.
+                val enabled = settingsStore.autoStartOnBoot.first()
+                if (Build.VERSION.SDK_INT >= 35) {
+                    // Android 15+ also sends BOOT_COMPLETED when leaving the stopped state.
+                    // That must not start a proxy on install or undo a stop in the same boot.
+                    val count = Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT, -1)
+                    @Suppress("DEPRECATION")
+                    val installedAt = appContext.packageManager.getPackageInfo(appContext.packageName, 0).firstInstallTime
+                    val bootAt = System.currentTimeMillis() - SystemClock.elapsedRealtime()
+                    if (!settingsStore.claimBoot(count, installedAt < bootAt)) {
+                        Log.i(TAG, "Skipped late or duplicate boot notification")
+                        return@launch
+                    }
+                }
+                if (!enabled) {
                     Log.i(TAG, "Boot completed, autostart disabled")
                     return@launch
                 }
