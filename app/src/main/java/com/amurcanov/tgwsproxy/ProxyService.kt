@@ -277,6 +277,7 @@ class ProxyService : Service() {
                 NativeProxy.setPoolSize(lastPoolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setCfProxyConfig(lastCfEnabled, lastCfPriority, lastCfDomain)
+                NativeProxy.setNetworkProfile(NetworkProfile.path(this@ProxyService))
                 NativeProxy.startProxy(lastBindIp, lastPort, lastIps, lastSecretKey, 1)
             }
         } catch (e: Exception) {
@@ -485,6 +486,7 @@ class ProxyService : Service() {
                 // Check that the explicitly bound address still belongs to this device.
                 DatagramSocket(null).use { it.bind(InetSocketAddress(address, 0)) }
             }
+            NativeProxy.setNetworkProfile(NetworkProfile.path(this@ProxyService))
             NativeProxy.refreshProxyNetwork()
         }
     } catch (e: CancellationException) {

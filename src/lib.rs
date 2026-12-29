@@ -3,9 +3,11 @@ pub mod cfproxy;
 pub mod config;
 mod connection_check;
 pub mod crypto;
+mod dial;
 pub mod faketls;
 pub mod h2media;
 pub mod proxy;
+mod routes;
 pub mod ws;
 
 use config::*;
@@ -389,6 +391,7 @@ pub extern "C" fn StopProxy() -> c_int {
     let rt = runtime();
     let network = state.network;
     let mut handle = state.handle;
+    let last_network = network.clone();
     rt.block_on(async move {
         linfo!("StopProxy: waiting for proxy tasks to finish (max 2s)");
         match tokio::time::timeout(Duration::from_secs(2), &mut handle).await {
@@ -405,6 +408,7 @@ pub extern "C" fn StopProxy() -> c_int {
         linfo!("StopProxy: done");
     });
 
+    last_network.lock().pools.flush_routes(true);
     STATS.reset();
     cfproxy::clear_doh_cache();
     cfproxy::clear_cfproxy_429_cooldowns();
@@ -511,8 +515,21 @@ pub unsafe extern "C" fn SetSecret(c_secret: *const c_char) {
     *PROXY_SECRET.write() = s;
 }
 
+/// # Safety
+/// The application supplies its own private file path as a valid C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetNetworkProfile(path: *const c_char) {
+    routes::select_file(cstr_to_string(path));
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn GetStats() -> *mut c_char {
+    let pools = state_cell()
+        .try_lock()
+        .and_then(|s| s.as_ref().map(|s| s.network.lock().pools.clone()));
+    if let Some(pools) = pools {
+        pools.flush_routes(false);
+    }
     let s = STATS.summary();
     CString::new(s).unwrap_or_default().into_raw()
 }

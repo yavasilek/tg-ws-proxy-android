@@ -7,6 +7,7 @@ use crate::cfproxy::{
 };
 use crate::config::*;
 use crate::crypto::TrackedStream;
+use crate::routes::{Routes, Way};
 use crate::{ldebug, linfo, lwarn};
 use bytes::{Bytes, BytesMut};
 use http::{Method, Request, StatusCode};
@@ -17,7 +18,6 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -98,7 +98,7 @@ impl Lane {
         base_domain: &str,
         cancel: CancellationToken,
     ) -> Result<Arc<Self>, Error> {
-        let socket = TcpStream::connect((host, 443)).await?;
+        let socket = crate::dial::connect(host, 443).await?;
         socket.set_nodelay(true)?;
         let name = rustls_pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| Error::Io(e.to_string()))?;
@@ -349,79 +349,23 @@ impl H2Pool {
         label: &str,
         cf: &crate::cfproxy::CfPort80Fallback,
     ) -> Option<Arc<Lane>> {
-        if !DC_DEFAULT_IPS.contains_key(&dc)
+        if cf.routes.h2_paused()
+            || !DC_DEFAULT_IPS.contains_key(&dc)
             || self.cancel.is_cancelled()
             || now_monotonic() < self.retry.lock().await.get(&dc).copied().unwrap_or(0.0)
         {
             return None;
         }
         let setup = async {
-            let domains = BALANCER.read().h2_domains(dc);
-            for raw_base in domains {
-                let base = normalize_cf_domain(&raw_base);
-                if base.is_empty()
-                    || cf.is_cooling(&base, true)
-                    || cfproxy_429_cooldown_remaining(&base) > Duration::ZERO
-                {
-                    continue;
-                }
-                let host = format!("kws{}.{}", dc, base);
-                if now_monotonic() < self.failed.lock().await.get(&host).copied().unwrap_or(0.0) {
-                    continue;
-                }
-                let slot = self
-                    .lanes
-                    .lock()
-                    .await
-                    .entry(host.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(None)))
-                    .clone();
-                let mut guard = slot.lock().await;
-                if cfproxy_429_cooldown_remaining(&base) > Duration::ZERO {
-                    continue;
-                }
-                if let Some(lane) = guard.as_ref() {
-                    if lane.cooling() {
-                        continue;
-                    }
-                    if !lane.cancel.is_cancelled() {
-                        return Some(lane.clone());
-                    }
-                    *guard = None;
-                }
-                let result = async {
-                    let lane = Lane::connect(&host, &base, self.cancel.child_token()).await?;
-                    lane.preflight().await?;
-                    Ok::<_, Error>(lane)
-                }
-                .await;
-                match result {
-                    Ok(lane) => {
-                        if self.cancel.is_cancelled() {
-                            return None;
-                        }
-                        if lane.check_quota().is_err() {
-                            continue;
-                        }
-                        *guard = Some(lane.clone());
-                        BALANCER.write().remember_h2(dc, &raw_base);
-                        linfo!("[{}] ROUTE DC{} media -> H2 {}", label, dc, host);
-                        return Some(lane);
-                    }
-                    Err(error) => {
-                        if !matches!(&error, Error::Transport(-429)) {
-                            self.failed
-                                .lock()
-                                .await
-                                .insert(host.clone(), now_monotonic() + COOLDOWN);
-                        }
-                        STATS.h2_errors.fetch_add(1, Ordering::Relaxed);
-                        ldebug!("H2 preflight {} failed: {:?}", host, error);
-                    }
-                }
-            }
-            None
+            let mut domains = BALANCER.read().h2_domains(dc);
+            cf.routes.order(Way::H2, dc, &mut domains, false);
+            crate::dial::stagger(domains, Duration::from_secs(1), |raw_base| async move {
+                self.try_domain(dc, label, cf, raw_base).await.ok_or(())
+            })
+            .await
+            .and_then(Result::ok)
         };
+
         tokio::select! {
             _=self.cancel.cancelled()=>None,
             result=tokio::time::timeout(Duration::from_secs(8),setup)=>match result {
@@ -430,6 +374,90 @@ impl H2Pool {
             }
         }
     }
+    async fn try_domain(
+        &self,
+        dc: i32,
+        label: &str,
+        cf: &crate::cfproxy::CfPort80Fallback,
+        raw_base: String,
+    ) -> Option<Arc<Lane>> {
+        let base = normalize_cf_domain(&raw_base);
+        if base.is_empty()
+            || cf.is_cooling(&base, true)
+            || cfproxy_429_cooldown_remaining(&base) > Duration::ZERO
+        {
+            return None;
+        }
+        let host = format!("kws{}.{}", dc, base);
+        if now_monotonic() < self.failed.lock().await.get(&host).copied().unwrap_or(0.0) {
+            return None;
+        }
+        let slot = self
+            .lanes
+            .lock()
+            .await
+            .entry(host.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone();
+        let mut guard = slot.lock().await;
+        if cfproxy_429_cooldown_remaining(&base) > Duration::ZERO {
+            return None;
+        }
+        if let Some(lane) = guard.as_ref() {
+            if lane.cooling() {
+                return None;
+            }
+            if !lane.cancel.is_cancelled() {
+                return Some(lane.clone());
+            }
+            *guard = None;
+        }
+        // Another client may have completed (or failed) while this one waited.
+        if cf.routes.h2_paused()
+            || now_monotonic() < self.failed.lock().await.get(&host).copied().unwrap_or(0.0)
+        {
+            return None;
+        }
+        let _permit = crate::cfproxy::acquire_cfproxy_attempt_slot().await?;
+        if cfproxy_429_cooldown_remaining(&base) > Duration::ZERO || self.cancel.is_cancelled() {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let result = async {
+            let lane = Lane::connect(&host, &base, self.cancel.child_token()).await?;
+            lane.preflight().await?;
+            Ok::<_, Error>(lane)
+        }
+        .await;
+        match result {
+            Ok(lane) => {
+                if self.cancel.is_cancelled() {
+                    return None;
+                }
+                if lane.check_quota().is_err() {
+                    return None;
+                }
+                cf.routes.opened(Way::H2, &base, started.elapsed());
+                *guard = Some(lane.clone());
+                BALANCER.write().remember_h2(dc, &raw_base);
+                linfo!("[{}] ROUTE DC{} media -> H2 {}", label, dc, host);
+                return Some(lane);
+            }
+            Err(error) => {
+                cf.routes.failed(Way::H2, &base);
+                if !matches!(&error, Error::Transport(-429)) {
+                    self.failed
+                        .lock()
+                        .await
+                        .insert(host.clone(), now_monotonic() + COOLDOWN);
+                }
+                STATS.h2_errors.fetch_add(1, Ordering::Relaxed);
+                ldebug!("H2 preflight {} failed: {:?}", host, error);
+            }
+        }
+        None
+    }
+
     pub(crate) async fn release_idle(&self) {
         // Dropping the last reference to a lane cancels its driver.
         self.lanes.lock().await.clear();
@@ -607,10 +635,12 @@ fn launch(
     STATS.bytes_up.fetch_add(length as i64, Ordering::Relaxed);
 }
 
-pub async fn bridge<R, W>(
+pub(crate) async fn bridge<R, W>(
     mut reader: R,
     mut writer: W,
     lane: Arc<Lane>,
+    routes: Arc<Routes>,
+    dc: i32,
     mut dec: TrackedStream,
     mut enc: TrackedStream,
     tag: u32,
@@ -620,6 +650,7 @@ pub async fn bridge<R, W>(
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let mut confirmed = false;
     let (tx, mut rx) = mpsc::channel(1);
     let mut client_tasks = JoinSet::new();
     client_tasks.spawn(async move {
@@ -701,6 +732,10 @@ pub async fn bridge<R, W>(
                             if !reply.body.is_empty() && entry.reply_id!=identity {entry.reply_id=identity.to_vec();entry.attempts=0;}
                         }
                         if !reply.body.is_empty() {
+                            if !confirmed {
+                                routes.confirmed(Way::H2, dc, &lane.base_domain);
+                                confirmed = true;
+                            }
                             let Ok(mut frame)=encode_reply(&reply.body,tag) else {break};enc.xor(&mut frame);
                             let result=tokio::select!{_=cancel.cancelled()=>break,
                                 result=tokio::time::timeout(Duration::from_secs(10),writer.write_all(&frame))=>result};
@@ -709,7 +744,14 @@ pub async fn bridge<R, W>(
                         }
                     },
                     Some(Err(Error::Transport(code)))=>{transport_error=Some(code);STATS.h2_errors.fetch_add(1,Ordering::Relaxed);break;},
-                    Some(Err(error))=>{STATS.h2_errors.fetch_add(1,Ordering::Relaxed);lwarn!("[{}] H2 request ended: {}",label,error);break;},
+                    Some(Err(error))=>{
+                        if !cancel.is_cancelled() && matches!(error, Error::Io(_)) {
+                            routes.failed(Way::H2,&lane.base_domain);
+                            if routes.media_failure(std::time::Instant::now()) {
+                                lwarn!("H2 media repeatedly failed; new media requests will use WebSocket for 30 minutes on this network");
+                            }
+                        }
+                        STATS.h2_errors.fetch_add(1,Ordering::Relaxed);lwarn!("[{}] H2 request ended: {}",label,error);break;},
                     None=>{},
                 }
             },
@@ -1160,6 +1202,8 @@ mod tests {
                 reader,
                 writer,
                 lane,
+                Arc::default(),
+                2,
                 crate::crypto::new_aes_ctr(&[1; 32], &[2; 16]),
                 crate::crypto::new_aes_ctr(&[3; 32], &[4; 16]),
                 PROTO_TAG_INTERMEDIATE,
@@ -1232,6 +1276,8 @@ mod tests {
             reader,
             writer,
             lane,
+            Arc::default(),
+            2,
             crate::crypto::new_aes_ctr(&[1; 32], &[2; 16]),
             crate::crypto::new_aes_ctr(&[3; 32], &[4; 16]),
             PROTO_TAG_INTERMEDIATE,

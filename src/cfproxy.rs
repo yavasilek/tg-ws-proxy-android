@@ -337,6 +337,7 @@ impl CfPortHealth {
 
 // Kept in ProxyPools so Android's network recovery starts a fresh TLS preference.
 pub(crate) struct CfPort80Fallback {
+    pub(crate) routes: std::sync::Arc<crate::routes::Routes>,
     enabled: bool,
     prefer_port80: AtomicBool,
     probe: tokio::sync::Mutex<()>,
@@ -347,6 +348,7 @@ pub(crate) struct CfPort80Fallback {
 impl CfPort80Fallback {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
+            routes: std::sync::Arc::new(crate::routes::Routes::load()),
             enabled,
             prefer_port80: AtomicBool::new(false),
             probe: tokio::sync::Mutex::new(()),

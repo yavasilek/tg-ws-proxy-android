@@ -2,6 +2,7 @@ use crate::cfproxy::*;
 use crate::config::*;
 use crate::crypto::*;
 use crate::faketls;
+use crate::routes::{Routes, Way};
 use crate::ws::*;
 use crate::{ldebug, linfo, lwarn};
 use byteorder::{ByteOrder, LittleEndian};
@@ -896,6 +897,10 @@ impl ProxyPools {
         self.h2.release_idle().await;
     }
 
+    pub(crate) fn flush_routes(&self, force: bool) {
+        self.cf_port80.routes.flush(force);
+    }
+
     pub(crate) fn cf_probe_uses_tls(&self) -> bool {
         self.cf_port80.use_tls()
     }
@@ -996,10 +1001,11 @@ pub fn is_http_transport(data: &[u8]) -> bool {
 // Сессионная статистика как в bridge_ws_reencrypt оригинала.
 // ---------------------------------------------------------------------------
 
-pub async fn bridge_ws<R, W>(
+async fn bridge_ws<R, W>(
     conn_read: R,
     conn_write: W,
     ws: RawWebSocket,
+    mut observed: Option<(Arc<Routes>, String)>,
     label: String,
     dc: i32,
     is_media: bool,
@@ -1125,10 +1131,16 @@ pub async fn bridge_ws<R, W>(
             let mut data = match recv_res {
                 Ok(d) => d,
                 Err(WsError::Timeout) => {
+                    if let Some((routes, domain)) = &observed {
+                        routes.failed(Way::ws(ws_down.secure), domain);
+                    }
                     *close_reason_down_c.lock().await = "upstream: timeout".to_string();
                     break;
                 }
                 Err(error) => {
+                    if let Some((routes, domain)) = &observed {
+                        routes.failed(Way::ws(ws_down.secure), domain);
+                    }
                     let reason = match error {
                         WsError::PeerClosed(_) => error.compact(),
                         WsError::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -1142,6 +1154,11 @@ pub async fn bridge_ws<R, W>(
                 }
             };
             let n = data.len();
+            if n > 4 {
+                if let Some((routes, domain)) = observed.take() {
+                    routes.confirmed(Way::ws(ws_down.secure), dc, &domain);
+                }
+            }
             STATS.bytes_down.fetch_add(n as i64, Ordering::Relaxed);
             down_bytes_c.fetch_add(n as i64, Ordering::Relaxed);
             down_packets_c.fetch_add(1, Ordering::Relaxed);
@@ -1303,7 +1320,7 @@ where
 {
     let attempt = TcpAttempt::begin(dst, port)?;
     let setup = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut remote = TcpStream::connect((dst, port)).await?;
+        let mut remote = crate::dial::connect(dst, port).await?;
         let _ = remote.set_nodelay(true);
         remote.write_all(init).await?;
         Ok::<_, std::io::Error>(remote)
@@ -1379,6 +1396,8 @@ async fn try_cfproxy_base_domain(
     let domain = format!("kws{}.{}", dc, base_domain);
     ldebug!(" CF try {}", domain);
 
+    let started = std::time::Instant::now();
+    let attempted = Way::ws(fallback.use_tls());
     let CfDial {
         result, via_doh, ..
     } = if early_retry {
@@ -1389,6 +1408,9 @@ async fn try_cfproxy_base_domain(
     let via = if via_doh { "DNS fallback" } else { "hostname" };
     match result {
         Ok(ws) => {
+            fallback
+                .routes
+                .opened(Way::ws(ws.secure), &base_domain, started.elapsed());
             clear_cfproxy_429_cooldown(&base_domain);
             ldebug!(
                 " CF ok {} via {} port={}",
@@ -1399,6 +1421,7 @@ async fn try_cfproxy_base_domain(
             Some((ws, base_domain))
         }
         Err(e) => {
+            fallback.routes.failed(attempted, &base_domain);
             if is_http_status_error(&e.cause, 429) {
                 mark_cfproxy_429_cooldown(&base_domain, &e.cause);
             }
@@ -1435,7 +1458,7 @@ async fn cfproxy_acquire_ws(
         return None;
     }
 
-    let ordered = if is_media && !early_retry {
+    let mut ordered = if is_media && !early_retry {
         let secure = fallback.use_tls();
         crate::balancer::BALANCER.write().media_domains(dc, |base| {
             let base = normalize_cf_domain(base);
@@ -1458,7 +1481,9 @@ async fn cfproxy_acquire_ws(
         ordered.len()
     );
 
-    let mut selected = if early_retry {
+    let way = Way::ws(fallback.use_tls());
+    fallback.routes.order(way, dc, &mut ordered, is_media);
+    let selected = if early_retry {
         let base = ordered
             .iter()
             .map(|domain| normalize_cf_domain(domain))
@@ -1469,33 +1494,17 @@ async fn cfproxy_acquire_ws(
             })?;
         try_cfproxy_base_domain(dc, &base, ws_path, fallback, true).await
     } else {
-        try_cfproxy_base_domain(dc, &ordered[0], ws_path, fallback, false).await
+        let attempts = crate::dial::stagger(ordered, Duration::from_secs(1), |base| async move {
+            try_cfproxy_base_domain(dc, &base, ws_path, fallback, false)
+                .await
+                .ok_or(())
+        });
+        tokio::select! {
+            biased;
+            _=cancel_token.cancelled()=>None,
+            result=attempts=>result.and_then(Result::ok),
+        }
     };
-    if !early_retry && selected.is_none() && ordered.len() > 1 {
-        let sem = Arc::new(tokio::sync::Semaphore::new(CFPROXY_FALLBACK_PARALLEL));
-        let mut attempts = tokio::task::JoinSet::new();
-        for bd in ordered.into_iter().skip(1) {
-            let sem = sem.clone();
-            let cancel = cancel_token.clone();
-            let fallback = fallback.clone();
-            let ws_path = ws_path.to_string();
-            attempts.spawn(async move {
-                tokio::select! {
-                    _ = cancel.cancelled() => None,
-                    r = async {
-                        let _p = sem.acquire().await.ok()?;
-                        try_cfproxy_base_domain(dc, &bd, &ws_path, &fallback, false).await
-                    } => r,
-                }
-            });
-        }
-        while let Some(attempt) = attempts.join_next().await {
-            if let Ok(Some(connection)) = attempt {
-                selected = Some(connection);
-                break;
-            }
-        }
-    }
 
     match selected {
         Some((ws, chosen_domain)) => {
@@ -1603,6 +1612,7 @@ where
                     conn_read,
                     conn_write,
                     ws,
+                    None,
                     label,
                     dc,
                     is_media,
@@ -1633,6 +1643,8 @@ where
                 conn_read,
                 conn_write,
                 lane,
+                pools.cf_port80.routes.clone(),
+                dc,
                 clt_dec.clone_state(),
                 clt_enc.clone_state(),
                 proto_tag,
@@ -1659,7 +1671,7 @@ where
             let Some(connected) = during_client_setup(&mut conn_read, dial).await else {
                 return false;
             };
-            if let Some((ws, _chosen_domain)) = connected {
+            if let Some((ws, chosen_domain)) = connected {
                 let Some(init) =
                     during_client_setup(&mut conn_read, ws.send_init(relay_init)).await
                 else {
@@ -1678,6 +1690,7 @@ where
                         conn_read,
                         conn_write,
                         ws,
+                        Some((pools.cf_port80.routes.clone(), chosen_domain)),
                         label,
                         dc,
                         is_media,
@@ -1691,6 +1704,10 @@ where
                     .await;
                     return true;
                 }
+                pools
+                    .cf_port80
+                    .routes
+                    .failed(Way::ws(ws.secure), &chosen_domain);
             }
         }
         if early_retry || fallback_dst.is_empty() {
@@ -2023,6 +2040,7 @@ async fn serve_core<R, W>(
                 conn_read,
                 conn_write,
                 direct,
+                None,
                 label,
                 dc,
                 is_media,
@@ -2144,6 +2162,7 @@ pub(crate) async fn run_proxy(
                 set_ws_pool_fronting_first(false);
                 STATS.clear_upstream_route();
 
+                network.pools.flush_routes(true);
                 network = network.next(&cancel_root);
                 *current_network.lock() = network.clone();
                 accepting.store(true, Ordering::Release);

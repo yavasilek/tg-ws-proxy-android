@@ -810,7 +810,7 @@ pub(crate) async fn ws_connect_detailed(
     }
     let path = if path.is_empty() { WS_PATH } else { path };
     let deadline = Instant::now() + timeout;
-    let raw_conn = timeout_at(deadline, TcpStream::connect((dial_addr, port)))
+    let raw_conn = timeout_at(deadline, crate::dial::connect(dial_addr, port))
         .await
         .map_err(|_| at_stage("TCP", WsError::Timeout))?
         .map_err(|e| at_stage("TCP", e.into()))?;

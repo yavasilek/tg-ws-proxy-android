@@ -12,6 +12,7 @@ interface ProxyLibrary : Library {
     fun StartProxy(host: String, port: Int, dcIps: String, secret: String, verbose: Int): Int
     fun StopProxy(): Int
     fun RefreshProxyNetwork(): Int
+    fun SetNetworkProfile(path: String)
     fun SetPoolSize(size: Int)
     fun SetBufferSizeKb(kb: Int)
     fun SetCfProxyCacheDir(cacheDir: String)
@@ -51,6 +52,8 @@ object NativeProxy {
     }
 
     fun refreshProxyNetwork(): Int = ProxyLibrary.INSTANCE.RefreshProxyNetwork()
+
+    fun setNetworkProfile(path: String) = ProxyLibrary.INSTANCE.SetNetworkProfile(path)
 
     fun setPoolSize(size: Int) {
         ProxyLibrary.INSTANCE.SetPoolSize(size)
